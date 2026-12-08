@@ -8,7 +8,7 @@ import sounddevice as sd
 import voicekey
 
 secs = float(sys.argv[1]) if len(sys.argv) > 1 else 6
-model, dev = voicekey.load_model(sys.argv[2] if len(sys.argv) > 2 else "small.en", "auto")
+model, dev = voicekey.load_model(sys.argv[2] if len(sys.argv) > 2 else "large-v3-turbo", "auto")
 print(f"input device: {sd.query_devices(kind='input')['name']}  (whisper on {dev})")
 for i in (3, 2, 1):
     print(f"talk in {i}...", flush=True); time.sleep(1)
@@ -22,6 +22,5 @@ with sd.InputStream(samplerate=16000, channels=1, dtype="float32", callback=cb):
     time.sleep(secs)
 audio = np.concatenate(chunks)[:, 0]
 peak, rms = float(np.abs(audio).max()), float(np.sqrt(np.mean(audio ** 2)))
-print(f"\npeak={peak:.3f} rms={rms:.4f}  ({'OK' if peak > 0.05 else 'TOO QUIET - check mute/volume'})")
-segs, _ = model.transcribe(audio, language="en", beam_size=1, vad_filter=True)
-print("heard:", " ".join(s.text.strip() for s in segs) or "(nothing)")
+print(f"\npeak={peak:.3f} rms={rms:.4f}  ({'TOO QUIET - check mute/volume' if peak < 0.05 else 'CLIPPING - lower mic input volume' if peak > 0.98 else 'OK'})")
+print("heard:", voicekey.transcribe(model, audio) or "(nothing)")

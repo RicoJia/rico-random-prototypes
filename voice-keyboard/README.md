@@ -21,11 +21,20 @@ It measures room noise for 1 s at startup, so stay quiet then.
 ```bash
 ./run.sh                      # hold Right Ctrl to talk
 ./run.sh --mode toggle --key f9   # tap F9 to start, tap again to stop
-./run.sh --model distil-large-v3  # more accurate, more VRAM
+./run.sh --model small.en         # faster startup, less VRAM, less accurate
 ```
 
-Startup takes about 30 s (model load and CUDA init). After that, an 11 s clip
-transcribes in about 0.2 s with `small.en` on the RTX A4000.
+Startup takes about 30 s (model load and CUDA init). After that, a 5 s clip
+transcribes in about 0.25 s with the default `large-v3-turbo` (beam 5) on the RTX A4000.
+
+## Accuracy
+
+- Default model is `large-v3-turbo`; on test clips it fixed errors `small.en` made
+  ("I am Phi ... Any of you?" became "I am fine. Thank you. And you?").
+- Beam search (`--beam 5`), gain normalization for quiet mics, and the last ~200
+  characters of dictation passed as context.
+- Check your mic with `.venv/bin/python mic_check.py`. If it reports CLIPPING, lower the
+  input volume in Sound settings; distorted audio hurts recognition.
 
 ## Spoken commands
 

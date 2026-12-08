@@ -58,6 +58,29 @@ def load_model(name, device):
     return WhisperModel(name, device="cpu", compute_type="int8"), "cpu"
 
 
+HALLUCINATIONS = {"thank you", "thanks for watching", "thank you for watching", "you", "bye", ""}
+MAX_GAIN = 20.0  # cap so near-silent clips don't become loud noise
+
+
+def normalize_gain(audio, target_peak=0.9):
+    """Scale quiet recordings up; Whisper is much less accurate on low-level audio."""
+    peak = float(np.abs(audio).max()) if len(audio) else 0.0
+    if peak < 1e-4:
+        return audio
+    return audio * min(MAX_GAIN, target_peak / peak)
+
+
+def transcribe(model, audio, language="en", prompt=None, beam_size=5):
+    """Transcribe one utterance and drop segments Whisper is unsure contain speech."""
+    segments, _ = model.transcribe(
+        normalize_gain(audio), language=language, beam_size=beam_size, initial_prompt=prompt,
+        condition_on_previous_text=False, temperature=[0.0, 0.2, 0.4],
+        vad_filter=True, vad_parameters={"threshold": 0.35, "speech_pad_ms": 300})
+    kept = [s.text.strip() for s in segments
+            if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
+    return " ".join(kept).strip()
+
+
 def notify(msg):
     subprocess.Popen(["notify-send", "-t", "1200", "-a", "voicekey", msg],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -98,12 +121,14 @@ def normalize_command(text):
 
 
 class VoiceKeyboard:
-    def __init__(self, model, hotkey, mode, language, prompt):
+    def __init__(self, model, hotkey, mode, language, prompt, beam_size=5):
         self.model = model
         self.hotkey = hotkey
         self.mode = mode
         self.language = language
         self.prompt = prompt
+        self.beam_size = beam_size
+        self.history = ""
         self.recorder = Recorder()
         self.kb = keyboard.Controller()
         self.recording = False
@@ -144,16 +169,20 @@ class VoiceKeyboard:
             except queue.Empty:
                 continue
             t0 = time.time()
-            segments, _ = self.model.transcribe(
-                audio, language=self.language, beam_size=1, vad_filter=True,
-                initial_prompt=self.prompt, condition_on_previous_text=False)
-            text = " ".join(s.text.strip() for s in segments).strip()
+            text = transcribe(self.model, audio, self.language, self.context_prompt(), self.beam_size)
             dt = time.time() - t0
             print(f"[voicekey] ({dt:.2f}s, {len(audio)/SAMPLE_RATE:.1f}s audio) {text!r}", flush=True)
             if text:
                 self.emit(text)
 
+    def context_prompt(self):
+        """Vocabulary hint plus the tail of recent dictation, so names and style stay consistent."""
+        recent = self.history[-200:].strip()
+        return " ".join(p for p in (self.prompt, recent) if p) or None
+
     def emit(self, text):
+        if normalize_command(text) in HALLUCINATIONS:
+            return  # Whisper often invents these from noise
         cmd = COMMANDS.get(normalize_command(text))
         if cmd == "enter":
             self.tap(keyboard.Key.enter)
@@ -171,6 +200,7 @@ class VoiceKeyboard:
             out = out + " " if not out.endswith("\n") else out
             self.kb.type(out)
             self.last_typed = out
+            self.history = (self.history + " " + out.strip())[-400:]
 
     def tap(self, key):
         self.kb.press(key)
@@ -181,9 +211,6 @@ class VoiceKeyboard:
         with keyboard.Listener(on_press=self.on_press, on_release=self.on_release) as listener:
             while not self.quit.is_set() and listener.running:
                 time.sleep(0.1)
-
-
-HALLUCINATIONS = {"thank you", "thanks for watching", "thank you for watching", "you", "bye", ""}
 
 
 class ContinuousListener(VoiceKeyboard):
@@ -242,25 +269,21 @@ class ContinuousListener(VoiceKeyboard):
             if not self.active.is_set():
                 preroll, speech, quiet = [], [], 0
                 continue
-            loud = np.sqrt(np.mean(b ** 2)) > self.threshold
+            rms = np.sqrt(np.mean(b ** 2))
             if not speech:
-                preroll = (preroll + [b])[-10:]  # keep 300 ms before speech starts
-                if loud:
+                preroll = (preroll + [b])[-17:]  # keep ~500 ms before speech starts
+                if rms > self.threshold:
                     speech, quiet = preroll[:], 0
                 continue
             speech.append(b)
-            quiet = 0 if loud else quiet + 1
+            # Hysteresis: a lower bar to stay in speech keeps soft word endings and trailing consonants.
+            quiet = 0 if rms > 0.6 * self.threshold else quiet + 1
             if quiet >= self.silence_blocks or len(speech) >= self.max_blocks:
                 audio = np.concatenate(speech)
                 if len(audio) >= SAMPLE_RATE * MIN_SECONDS:
                     self.jobs.put(audio)
                 preroll, speech, quiet = [], [], 0
         stream.stop()
-
-    def emit(self, text):
-        if normalize_command(text) in HALLUCINATIONS:
-            return  # Whisper often invents these from noise
-        super().emit(text)
 
     def run(self):
         self.calibrate()
@@ -286,13 +309,14 @@ def parse_key(name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="small.en",
-                    help="faster-whisper model: tiny.en, base.en, small.en, medium.en, large-v3, distil-large-v3")
+    ap.add_argument("--model", default="large-v3-turbo",
+                    help="faster-whisper model: large-v3-turbo (default, accurate), small.en (fast, less VRAM), large-v3")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     ap.add_argument("--key", default="ctrl_r", help="pynput Key name (ctrl_r, alt_r, f9, scroll_lock, ...)")
     ap.add_argument("--mode", default="hold", choices=["hold", "toggle", "listen"],
                     help="hold-to-talk, press-to-toggle, or listen (always on, Enter toggles, types at pauses)")
     ap.add_argument("--pause", type=float, default=0.8, help="listen mode: seconds of silence that end a sentence")
+    ap.add_argument("--beam", type=int, default=5, help="beam size; 1 is fastest, 5 is more accurate")
     ap.add_argument("--language", default="en")
     ap.add_argument("--prompt", default="ROS, SLAM, LiDAR, IMU, Python, C++, CUDA, git, Docker.",
                     help="vocabulary hint passed to Whisper as initial_prompt")
@@ -309,9 +333,10 @@ def main():
     try:
         if args.mode == "listen":
             ContinuousListener(model, parse_key(args.key), args.mode, args.language, args.prompt,
-                               silence_s=args.pause).run()
+                               beam_size=args.beam, silence_s=args.pause).run()
         else:
-            VoiceKeyboard(model, parse_key(args.key), args.mode, args.language, args.prompt).run()
+            VoiceKeyboard(model, parse_key(args.key), args.mode, args.language, args.prompt,
+                          beam_size=args.beam).run()
     except KeyboardInterrupt:
         pass
 
