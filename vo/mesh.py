@@ -1,6 +1,7 @@
 """Fuse depth and color along the trajectory into mesh.ply (TSDF fusion).
 
 Uses trajectory_loop.txt when loop.py has written one, else trajectory.txt.
+Mirrors marked in view.py become flat surfaces.
 """
 
 import argparse
@@ -12,6 +13,7 @@ import numpy as np
 import open3d as o3d
 
 import evaluate
+import mirrors
 import vo
 
 TRUNCATION = 4.0  # voxels
@@ -45,19 +47,27 @@ def main():
     height, width = cv2.imread(str(folder / files[round(times[0], 6)][0])).shape[:2]
     maps = undistortion_maps(camera, width, height)
     K = camera.K
+    marked = mirrors.in_world(mirrors.load(folder), times, poses)
+    if marked:
+        print(f"flattening {len(marked)} mirrors")
+    x, y = np.meshgrid(np.arange(width), np.arange(height))
+    rays = np.dstack([(x - K[0, 2]) / K[0, 0], (y - K[1, 2]) / K[1, 1], np.ones_like(x)])
     core, tgeo = o3d.core, o3d.t.geometry
     device = core.Device("CUDA:0" if core.cuda.is_available() else "CPU:0")
     intrinsics = core.Tensor(K)
     depth_units = 1 / camera.depth_scale
 
-    def load(t):
-        rgb, depth = files[round(t, 6)]
+    def load(k):
+        rgb, depth = files[round(times[k], 6)]
         color = cv2.cvtColor(cv2.imread(str(folder / rgb)), cv2.COLOR_BGR2RGB)
         z = cv2.imread(str(folder / depth), cv2.IMREAD_UNCHANGED)
         color = cv2.remap(color, *maps, cv2.INTER_LINEAR)
         z = cv2.remap(z, *maps, cv2.INTER_NEAREST)
         # Depth smears across object edges; drop pixels next to a jump.
         meters = z.astype(np.float32) * camera.depth_scale
+        if marked:
+            meters = mirrors.flatten(meters, rays, poses[k], marked).astype(np.float32)
+            z = meters / camera.depth_scale
         kernel = np.ones((3, 3), np.uint8)
         jump = cv2.dilate(meters, kernel) - cv2.erode(meters, kernel)
         z[jump > 0.05 * meters] = 0
@@ -69,8 +79,8 @@ def main():
         voxel_size=args.voxel, block_resolution=16, block_count=20000, device=device)
     with ThreadPoolExecutor(4) as pool:
         for start in range(0, len(times), 16):  # small batches bound memory
-            batch = slice(start, start + 16)
-            for (color, z), pose in zip(pool.map(load, times[batch]), poses[batch]):
+            batch = range(start, min(start + 16, len(times)))
+            for (color, z), pose in zip(pool.map(load, batch), poses[batch]):
                 color = tgeo.Image(core.Tensor(color)).to(device)
                 z = tgeo.Image(core.Tensor(z)).to(device)
                 extrinsics = core.Tensor(np.linalg.inv(pose))

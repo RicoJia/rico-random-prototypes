@@ -6,7 +6,6 @@ graph with the VIO motion. Reads trajectory.txt, writes trajectory_loop.txt.
 """
 
 import argparse
-import json
 from multiprocessing import Pool
 from pathlib import Path
 
@@ -171,11 +170,7 @@ def main():
 
     t, T = evaluate.pose_matrices(folder / "trajectory.txt")
     files = {round(s, 6): (rgb, depth) for s, rgb, depth in vo.read_sequence(folder)}
-    accel = np.loadtxt(folder / "accel.csv", delimiter=",", skiprows=1)
-    still = (accel[:, 0] >= t[0]) & (accel[:, 0] < t[0] + 2)
-    R_ic = np.array(json.loads((folder / "camera.json").read_text())["color_to_imu"]["rotation"])
-    up = R_ic.T @ accel[still, 1:].mean(0)
-    up /= np.linalg.norm(up)
+    up = vo.up_direction(folder, t[0])
 
     pairs = candidates(t, T)
     needed = sorted({k for pair in pairs for k in pair})

@@ -40,8 +40,9 @@ python evaluate.py recordings/kitchen   # drift from first to last frame, gyro a
 
 ```bash
 python mesh.py recordings/kitchen       # writes mesh.ply, on the GPU if available
-python view.py recordings/kitchen       # 3D viewer with a ruler (Shift+click two points)
+python view.py recordings/kitchen       # 3D viewer: WASD and arrow keys, ruler, mirror marking
 ```
 
 `mesh.py` and `evaluate.py` use the loop-closed trajectory when there is one.
-Glass and mirrors reconstruct poorly; a mirror adds a phantom room behind the wall.
+Glass reconstructs poorly. A mirror adds a phantom room behind the wall: in `view.py`,
+press M, Shift+click the four corners of each mirror, then rerun `mesh.py`.

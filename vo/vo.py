@@ -19,6 +19,7 @@ class Camera:
         self.K = np.array([[c["fx"], 0, c["cx"]], [0, c["fy"], c["cy"]], [0, 0, 1]])
         self.distortion = c["distortion"]
         self.depth_scale = c["depth_scale"]
+        self.size = (c["width"], c["height"])
 
     def undistort(self, pixels):
         """Ideal pinhole pixels. The D455's inverse Brown-Conrady model maps
@@ -103,6 +104,15 @@ def read_sequence(folder):
     for line in (folder / "associations.txt").read_text().splitlines():
         t, rgb, _, depth = line.split()
         yield float(t), rgb, depth
+
+
+def up_direction(folder, start):
+    """Unit vector opposing gravity in the first camera's frame, from a still start."""
+    accel = np.loadtxt(folder / "accel.csv", delimiter=",", skiprows=1)
+    still = (accel[:, 0] >= start) & (accel[:, 0] < start + 2)
+    R = json.loads((folder / "camera.json").read_text())["color_to_imu"]["rotation"]
+    up = np.array(R).T @ accel[still, 1:].mean(0)
+    return up / np.linalg.norm(up)
 
 
 def load_frame(folder, camera, orb, rgb, depth):
