@@ -1,0 +1,374 @@
+# How it works, what we found, and what went wrong
+
+We walk around indoors with one RealSense D455 camera, and get back a 3D model that we can
+walk through and measure. This doc has three parts:
+
+1. [How it works](#part-1-how-it-works): the steps, in the order we run them.
+2. [What we found](#part-2-what-we-found): what limits the quality, with numbers.
+3. [Problems and how we solved them](#part-3-problems-and-how-we-solved-them).
+
+The commands are in [README.md](README.md). The numbers come from three recordings:
+
+| Recording | What it shows | Length | Camera path |
+|---|---|---|---|
+| `room2` | one room | 53 s | 3.2 m |
+| `room1` | a whole-house walk | 247 s | 52 m |
+| `gingerbread_house` | two gingerbread houses on a counter, with people walking by | 66 s | 6.5 m |
+
+## Part 1: How it works
+
+```mermaid
+flowchart TD
+    record["1. Record color, depth, motion<br/>record.py"] --> path["2. Work out the camera path<br/>vio.py"]
+    path --> moving["3. Leave out what moves<br/>objects.py (optional)"]
+    moving -- "run vio.py again" --> path
+    path --> loop["4. Recognize places seen twice<br/>loop.py"]
+    loop --> mesh["5. Merge depth into a surface<br/>mesh.py"]
+    loop --> splat["6. Train a photo-like model<br/>splat.py"]
+    splat --> detail["7. Sharpen the surface<br/>mesh.py --detail"]
+    splat --> crop["8. Rebuild one object finely<br/>--crop, polish.py"]
+    mesh --> view["9. Walk, measure, mark mirrors<br/>view.py"]
+    detail --> view
+    crop --> view
+```
+
+### 1. Record color, depth and motion (`record.py`)
+
+First we save three things. The color and depth images come 30 times a second at 848 × 480.
+At the same time, the motion sensor (IMU) reports turning and acceleration 200 times a second.
+We save everything to disk, so that we can rerun every later step on exactly the same data.
+
+We hold the camera still for the first 2–3 seconds. While it is still, the accelerometer feels
+only gravity, so we learn which way is up, and the gyro should read zero, so whatever it does
+read is its error (bias).
+
+### 2. Work out the camera path (`vio.py`)
+
+Now we need to know where the camera was for each image, because without that we can't put the
+images together. We use the images and the motion sensor together (visual-inertial odometry),
+since each covers for the other: images don't drift while we look at the same thing, and the
+motion sensor keeps going when the images are blurry or show a blank wall. Nothing is trained
+here. It is all geometry.
+
+1. **Follow corners from image to image.** We pick up to 300 corners at least 20 pixels apart,
+   so that one busy object can't dominate, and find each one again in the next image (optical
+   flow). The gyro tells us how the camera turned, so we know where to start looking. Then we
+   follow each corner backward too, and if it doesn't return to within 1 pixel, we drop it.
+2. **Guess the new position from motion alone.** Every 3rd image (10 times a second) becomes a
+   keyframe. We add up the motion samples since the last keyframe to predict where the camera
+   is now.
+3. **Throw out corners that disagree.** If a corner is more than 12 pixels from where the
+   prediction puts it, we drop it. Then we keep only the largest group of corners that agree on
+   one camera position, to within 2.5 pixels (RANSAC). This also removes some moving things.
+4. **Trust close depth more than far depth.** The D455 measures depth by comparing two
+   infrared images, so its error grows with the square of the distance. With the 0.2 pixels of
+   error we assume, that is about 2 cm at 2 m, but 8 cm at 4 m. We therefore feed depth in as a
+   pixel shift between two cameras, which gives it the right error at every distance.
+5. **Solve for everything together.** Finally we find the camera positions, speeds, sensor
+   biases and corner positions that best fit all the measurements so far (a factor graph,
+   solved with GTSAM iSAM2). Later images can still correct earlier positions.
+
+The result is `trajectory.txt`, one camera position and direction per keyframe.
+
+### 3. Leave out what moves (`objects.py`, optional)
+
+Everything after this assumes that the world stands still. If a person walks by, they leave a
+smear in the model, and they can pull the camera path along with them. So we look for movers in
+two ways:
+
+1. **Look for things in space that was empty.** If a point sits where the camera saw empty space
+   a moment earlier or later, something must have moved there. We compare each keyframe with
+   8 others up to 3 seconds away, and at least 2 of them must agree. We only look 3 seconds away
+   because the camera path hardly drifts in that time. The gap has to be 6 cm plus more for
+   distance (12 cm at 2 m), since depth gets noisier farther away.
+2. **Outline known objects.** At the same time, a neural network (RF-DETR) outlines the objects
+   it knows. We always remove people and animals, even while they stand still. We remove any
+   other object whole if at least 30% of it was moving in 3 or more keyframes.
+
+The first check needs no training and works for things the network has never seen. The second
+one gives a clean outline. We then run `vio.py` again with `--filter-moving`, so that the camera
+path no longer uses those pixels.
+
+### 4. Recognize places seen twice (`loop.py`)
+
+Small errors in the path add up (drift). After the 52 m walk in `room1`, the camera was about
+0.7 m off by the time it returned, so some walls appeared twice. Therefore, when the camera comes
+back to a place, we match the new image with the old one directly and correct the whole path
+(loop closure).
+
+1. **Find pairs that may show the same place.** We take every 4th keyframe, and look for others
+   at least 15 seconds apart, within 2.5 m, and facing within 60° of the same direction.
+2. **Match them.** We compare the fine texture around the corners (ORB features) and compute how
+   the camera moved between the two images. At least 25 corners must agree.
+3. **Throw out fake matches**, because one bad match would bend the whole path. The motion
+   sensor knows which way is up, so a match that tilts the camera by 4° or more must be wrong. A
+   match also needs a second one nearby that says the same, to within 15 cm and 3°.
+4. **Spread the correction along the path.** Finally we adjust all the positions, so that the
+   error is shared over the whole walk instead of appearing as one jump (a pose graph).
+
+The result is `trajectory_loop.txt`. `evaluate.py` then measures the drift that is left.
+
+### 5. Merge the depth into one surface (`mesh.py`)
+
+Next we divide space into 1.5 cm cells. For each depth image, each cell near a surface records
+how far it is from that surface, and we average this over all images (TSDF fusion). Averaging
+cancels out much of the depth noise. The surface is where the average distance is zero.
+
+Some depth is bad, so we first drop anything beyond 3.5 m and any pixel next to a sudden jump in
+depth, where the camera blends the front and the back. Afterwards we keep only surfaces with
+enough views behind them (a weight of 5), and remove loose pieces under 500 triangles.
+
+The result is `mesh.ply`, which has the right shape but soft color.
+
+### 6. Train a photo-like model (`splat.py`, optional)
+
+Here we describe the scene as up to a million small, soft, colored blobs (a Gaussian splat).
+We draw the blobs from a camera position, compare the drawing with the real photo, nudge the
+blobs to match better, and repeat. This is the training. Only this step and `polish.py` in step 8
+train on our recording.
+
+1. **Pick the sharpest photos.** We split the keyframes into 300 groups and take the sharpest
+   photo from each. Every 8th one is kept out of training, so that we can test on photos the
+   model has never seen.
+2. **Start from the measured depth.** We place blobs on the depth points, 1.5 cm apart, or
+   coarser in a large space. The depth also keeps guiding the shape during training.
+3. **Fit the camera's flaws too.** While the blobs train, we also fit a small position
+   correction, a brightness, and an exposure time for each photo. We then blur each drawing the
+   way the moving camera blurred the photo. Otherwise, all of these flaws would end up in the
+   model as blur.
+
+We get `splat.ply`, which looks like the photos, and `splat_views.npz`, which holds the corrected
+positions. The next two steps depend on those corrections.
+
+### 7. Sharpen the surface (`mesh.py --detail`, optional)
+
+The normal mesh averages the color from every photo, including blurry and distant ones. So now we
+rebuild it with the corrected positions, add points in between (about 6 mm apart), and color each
+point mostly from the photos that saw it best. Each photo counts with a weight of
+
+$$w = \left(\frac{\cos\theta}{z^2\,(1 + b^2)}\right)^3$$
+
+where $\theta$ is how far from head-on the photo saw the surface, $z$ is the distance, and $b$ is
+the motion blur in pixels. For example, a photo from twice as far away counts 64 times less.
+
+### 8. Rebuild one object finely (`--crop` and `polish.py`, optional)
+
+For a small object, we spend all the detail on one box, such as 60 cm around the gingerbread
+houses:
+
+1. **Train a new splat on the box** (`splat.py --crop`). We use only photos that show the box,
+   start with blobs 1.5 mm apart inside it, and give everything outside a tenth of the weight.
+2. **Build the surface from the splat** (`mesh.py --crop`), in 1 mm cells. We use the splat's
+   depth instead of the camera's, because the D455 measures little closer than 0.4 m.
+3. **Rebuild the splat on that surface** (`polish.py`). We cover the surface with small flat
+   blobs 0.7 mm apart, and refine them with the photos plus 150 close-up pictures of the
+   surface. This keeps the splat sharp when we move in close.
+
+We get `crop.ply` for measuring and `crop_sharp.ply` for looking.
+
+### 9. Walk through it and measure (`view.py`)
+
+Finally we walk through the model with the keyboard, and Shift+click two points to measure
+between them. **G** switches between the mesh and the splat, but the ruler always uses the mesh.
+A mirror looks like a window into a second room, so we can mark its four corners, and `mesh.py`
+then replaces the fake room with a flat panel.
+
+### What this does not do
+
+- It doesn't run live. We record first and process afterwards.
+- It doesn't fill in what the camera never saw. Those places stay empty.
+- It can't merge two recordings, or notice that something was moved while out of view.
+- Its scale has never been checked with a tape measure, so treat lengths as unverified.
+
+## Part 2: What we found
+
+### The camera path is good once we revisit places
+
+"Before" is the path from `vio.py`, and "after" includes `loop.py`.
+
+| Recording | Error when revisiting a place, before | After |
+|---|---|---|
+| `room2` | 6.4 cm | 1.0 cm |
+| `gingerbread_house` | 1.8 cm | 0.5 cm |
+| `room1`, hallway pictures | 54 cm | 24 cm |
+| `room1`, bedroom painting | 35 cm | 14 cm |
+
+The two `room1` rows are a harder test: we left that place out of the correction, and used it only
+to check. The other two rows use matches between the start and the end of the recording, which
+`loop.py` may also have used, so they show how well the path fits rather than an independent
+accuracy.
+
+### Depth helps the shape, not the picture
+
+We retrained `room2` with one thing switched off at a time (300,000 blobs, 2,000 steps). Picture
+match is PSNR on photos kept out of training, and higher is better.
+
+| Change | Picture match | Depth error |
+|---|---|---|
+| Everything on | 28.1 dB | 13 mm |
+| Without depth | 28.1 dB | **44 mm** |
+| Without position correction | 27.1 dB | |
+| Without brightness correction | 27.3 dB | |
+| 100,000 blobs | 27.4 dB | |
+| 1,000,000 blobs | 29.9 dB | |
+
+So without depth the pictures look just as good, but the shape is 3 times worse. With the normal
+settings, `room2` reaches 32.0 dB and a depth error of 7 mm.
+
+### For small objects, position error is the limit
+
+The splat typically moved the `gingerbread_house` cameras by 5 mm, and the `room1` cameras by
+12 mm (medians). In a room that hardly shows. But a candy is about 1 cm wide, so our first
+gingerbread model had doubled and smeared candies, even with 1 mm cells. Once we used the
+corrected positions, the candies and the roof shingles became readable.
+
+### Sharp color comes from choosing photos, not from more depth
+
+At 1.8 m, one camera pixel covers about 4 mm, so the photos hold much finer detail than 1.5 cm
+cells can keep. We compared the normal and `--detail` meshes of `room1` against 87 photos that we
+left out:
+
+| | Normal | `--detail` |
+|---|---|---|
+| Points | 2.5 million | 15.6 million |
+| Picture match | 17.4 dB | 20.7 dB |
+| Fine detail, compared with the photo | 38% | 88% |
+| Depth difference from the camera | 15.9 mm | 15.5 mm |
+
+The color became much sharper, but the shape stayed about the same. Part of the 88% is noise, so
+the real gain is somewhat smaller.
+
+### The mesh and the splats are good at different things
+
+We compared the gingerbread models with 31 sharp photos kept out of training:
+
+| Model | Picture match on the filmed path | Up close, off the path |
+|---|---|---|
+| `crop.ply` (surface) | 22.7 dB | sharp, with small cracks and color streaks |
+| `crop_splat.ply` (from photos) | **27.3 dB** | brush strokes and fuzzy edges |
+| `crop_sharp.ply` (after `polish.py`) | 25.8 dB | sharp and clean |
+
+We judged the last column by eye, in five close-up views. So use the surface to measure,
+`crop_splat.ply` to replay the filmed view, and `crop_sharp.ply` to move in close.
+
+### How we film matters more than how long we train
+
+- **Move slowly, with the lights on.** About half of the `room1` photos have visible motion blur.
+  In an early `room2` test, the blurriest third of the photos scored about 2 dB below the sharpest.
+- **Stay 0.4–0.6 m from a small object.** Closer than 0.4 m, the D455 measured depth on only about
+  40% of the gingerbread houses, against at least 83% at 0.4–0.5 m. About half of that recording
+  was too close.
+- **Film from low down as well as from all around.** Two gingerbread walls are missing because
+  the roofs hid them from above. We had 9 and 6 photos from those sides, but none from low enough.
+
+## Part 3: Problems and how we solved them
+
+These follow the same order as the steps in Part 1.
+
+### Recording
+
+1. **Depth images were up to 1.46 s old.** At startup, the camera software paired new color images
+   with old depth. We now wait for 30 good pairs in a row, and skip any pair more than 5 ms apart.
+2. **We couldn't read the motion sensor.** Linux allows only root to read it by default. We
+   installed Intel's device rules (`99-realsense-libusb.rules`), which is a one-time step.
+3. **Depth cut out while the camera sat still.** In our first recording, 78 of 504 keyframes had
+   no usable depth. We suspect the camera's auto exposure, but couldn't reproduce it. So
+   `record.py` now warns when under 40% of the pixels have depth, and `vio.py` ignores the depth
+   in those images.
+
+### Camera path
+
+4. **Images alone got lost.** Our first version used only images, and lost 1,185 of 1,510 frames.
+   We added the motion sensor, and it then followed the whole recording. (We later recorded over
+   this one, so we can't repeat the test.)
+5. **The motion sensor's clock was off by 9 ms.** We found this by comparing its turning with the
+   turning seen in the images, and `vio.py` now corrects for it.
+6. **Gravity read 9.55 instead of 9.81 m/s².** The accelerometer isn't calibrated. Since the
+   camera starts still, we take the difference as its starting error, and keep refining that.
+7. **Walls appeared twice in `room1`.** This was drift of about 0.7 m, and `loop.py` fixed it by
+   recognizing the places we passed twice.
+
+### Moving objects
+
+8. **The network missed a sliding chair.** We pasted a moving chair into `room2` as a test. The
+   network missed it in most frames, and following points on the object missed it completely. We
+   switched to checking for things in space that was empty. That caught the chair in 135 of 143
+   keyframes, and cut the stray points it left in the mesh from 4,000 to 289.
+9. **Then still things looked like they moved.** The new check raised an alarm in 778 of the 2,471
+   `room1` keyframes, because small position and lens errors made walls seem to shift. We now
+   correct for the lens, and line up the two views before deciding. That left 14 keyframes, with
+   things such as a mirror reflection and a ceiling fan blade.
+
+### Mesh
+
+10. **The mesh came out empty.** The older fusion class in Open3D 0.20 returns nothing, even for
+    one image. We use the newer `VoxelBlockGrid`, which also runs on the GPU.
+11. **A whole house didn't fit in GPU memory.** Extracting the surface takes several times more
+    memory than building it, so we do that last part in main memory. `room1` still needs about
+    6.5 GB of the 8 GB, so close the viewer first.
+12. **Smaller cells crashed.** On the CPU, 6 mm cells ran for almost 8 minutes and then crashed. So
+    `--detail` builds 12 mm cells on the GPU and then splits every triangle, since only the color
+    needs the extra points. This took 74 s.
+13. **Picking the best photos left patches and seams.** Neighboring points took their color from
+    photos with different brightness. We now even out the brightness first, and let each photo fade
+    out near its edges instead of stopping suddenly.
+14. **Mirrors added a second room.** In a test copy, marking one mirror cut the fake points behind
+    it from 5,633 to 130. We haven't marked the mirrors in the real `room1` yet.
+
+### Splat
+
+15. **Long training slowly erased the house.** The error rose from 0.12 to over 0.19. Training
+    always pulls blobs to be fewer and smaller, and that pull also reached the rooms that the
+    current photo didn't show. We now update only the blobs in view, and only the settings of the
+    photo in use. Together with blur fitting and longer training, this improved `room1`:
+
+    | `room1`, 87 photos kept out | Before | After |
+    |---|---|---|
+    | Picture match | 23.2 dB | 24.5 dB |
+    | Fine detail, compared with the photo | 17% | 47% |
+    | Depth error | 7.2 cm | 2.6 cm |
+
+    It isn't better everywhere: 22 of the 87 photos score lower than before.
+16. **Training was slow and the viewer used too much memory.** Two choices made the training math
+    slow: selecting pixels by index, and gsplat's memory-saving mode. Changing both in training
+    cut a step from 126 to 37 ms. The viewer keeps the memory-saving mode, which cut it from 6.1
+    to 1.3 GB.
+
+17. **The splat looked too dark in the viewer.** Open3D changes the brightness of background images,
+    and we draw the splat as one. `view.py` now cancels that change first.
+
+### Gingerbread houses
+
+18. **The houses came out coarse.** The first splat covered the whole kitchen, so its blobs started
+    2.6 cm apart, which is wider than a candy. We therefore added `--crop`, to spend the detail on
+    one box.
+19. **Two walls are empty.** The camera never saw them, so no processing can bring them back. We
+    first thought we had filmed the houses from all around, because we had checked the directions
+    but not the height. This is **not solved** and needs a new recording (see below).
+20. **Up close, the splat was softer than the surface.** We first blamed blurry photos, but that
+    was wrong: along the filmed path the splat actually beat the surface (27.3 against 22.7 dB).
+    The real cause was long, loose blobs, about 2.3 mm each. They blend into a sharp picture from
+    where we filmed, but look like brush strokes from elsewhere. It took several tries to fix:
+
+    | What we tried | Picture match | What was still wrong |
+    |---|---|---|
+    | Start from the surface points | 25.7 dB | dark cracks |
+    | Split long blobs, add close-up pictures | 27.9 dB | feathery edges |
+    | Count the close-ups much more | 27.0 dB | matched the photos worse, so we went back |
+    | Start on the surface, random background | 26.2 dB | dark specks |
+    | Also hold blobs to their starting color | 25.2 dB | gaps, like a screen door |
+    | Also set a minimum size, and hold more loosely | **25.8 dB** | clean, so this became `polish.py` |
+
+    The second try scored best of these but still looked feathery. That is why we chose by looking at
+    close-ups as well as by the score, which only measures the filmed path.
+
+## What is still open
+
+- **Scale:** measure a door or cabinet with a tape, and compare it with the ruler in `view.py`.
+- **Moving objects:** the filter caught real people, but for other things we have only tested the
+  pasted chair. We need a recording where someone slides a real chair or carries a box.
+- **The missing walls:** record the houses again in one take, without moving them. Do one slow loop
+  at roof-edge height and a second one looking down at about 45°, both from 0.4–0.6 m away.
+- **Blur:** a short, fixed exposure in `record.py` should help, but dim rooms would look noisier.
+- **Tests:** the project has no automated tests. `evaluate.py` and `splat.py` print their own
+  scores, but the other comparisons came from one-off scripts that we didn't keep.

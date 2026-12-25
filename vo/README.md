@@ -1,5 +1,7 @@
 # Indoor visual odometry and 3D reconstruction (RealSense D455)
 
+[HOW_IT_WORKS.md](HOW_IT_WORKS.md) explains each step, what we found, and the problems we solved.
+
 ## Setup
 
 ```bash
