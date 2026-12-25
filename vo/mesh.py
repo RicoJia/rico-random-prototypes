@@ -1,4 +1,7 @@
-"""Fuse depth and color along trajectory.txt into mesh.ply (TSDF fusion)."""
+"""Fuse depth and color along the trajectory into mesh.ply (TSDF fusion).
+
+Uses trajectory_loop.txt when loop.py has written one, else trajectory.txt.
+"""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +39,9 @@ def main():
 
     camera = vo.Camera(folder / "camera.json")
     files = {round(t, 6): (rgb, depth) for t, rgb, depth in vo.read_sequence(folder)}
-    times, poses = evaluate.pose_matrices(folder / "trajectory.txt")
+    path = evaluate.best_trajectory(folder)
+    print(f"using {path.name}")
+    times, poses = evaluate.pose_matrices(path)
     height, width = cv2.imread(str(folder / files[round(times[0], 6)][0])).shape[:2]
     maps = undistortion_maps(camera, width, height)
     K = camera.K

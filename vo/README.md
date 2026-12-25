@@ -32,6 +32,7 @@ recorder warns when depth is poor; stop and restart if it keeps warning.
 
 ```bash
 python vio.py recordings/kitchen        # writes trajectory.txt (TUM format)
+python loop.py recordings/kitchen       # corrects drift at revisited places, writes trajectory_loop.txt
 python evaluate.py recordings/kitchen   # drift from first to last frame, gyro agreement
 ```
 
@@ -42,4 +43,5 @@ python mesh.py recordings/kitchen       # writes mesh.ply, on the GPU if availab
 python view.py recordings/kitchen       # 3D viewer with a ruler (Shift+click two points)
 ```
 
-Glass and mirrors reconstruct poorly.
+`mesh.py` and `evaluate.py` use the loop-closed trajectory when there is one.
+Glass and mirrors reconstruct poorly; a mirror adds a phantom room behind the wall.

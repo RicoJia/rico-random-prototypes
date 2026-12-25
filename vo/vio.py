@@ -20,6 +20,7 @@ import gtsam
 import numpy as np
 from gtsam.symbol_shorthand import B, L, V, X
 
+import evaluate
 import vo
 
 GRAVITY = 9.81
@@ -369,13 +370,11 @@ def main():
             counts.append(count)
         vio.optimize()
 
-    lines = []
-    for t, T in zip(vio.times, vio.trajectory()):
-        pose = [*T[:3, 3], *vo.quaternion(T[:3, :3])]
-        lines.append(f"{t:.6f} " + " ".join(f"{v:.6f}" for v in pose) + "\n")
-    (folder / "trajectory.txt").write_text("".join(lines))
+    evaluate.write_trajectory(folder / "trajectory.txt", vio.times, vio.trajectory())
+    # Any loop closure was computed from the old trajectory.
+    (folder / "trajectory_loop.txt").unlink(missing_ok=True)
 
-    print(f"{len(lines)} keyframes, {len(vio.landmarks)} landmarks, "
+    print(f"{len(vio.times)} keyframes, {len(vio.landmarks)} landmarks, "
           f"median {np.median(counts):.0f} observations per keyframe, {blank_depth} keyframes without usable depth")
     for a, b in dropouts(vio.times[1:], counts):
         print(f"IMU only from {a - start:.1f} to {b - start:.1f} s")

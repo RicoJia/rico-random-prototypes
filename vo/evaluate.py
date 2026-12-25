@@ -26,6 +26,19 @@ def pose_matrices(path):
     return data[:, 0], T
 
 
+def write_trajectory(path, times, poses):
+    with open(path, "w") as f:
+        for t, T in zip(times, poses):
+            pose = [*T[:3, 3], *vo.quaternion(T[:3, :3])]
+            f.write(f"{t:.6f} " + " ".join(f"{v:.6f}" for v in pose) + "\n")
+
+
+def best_trajectory(folder):
+    """The loop-closed trajectory if there is one, else the VIO one."""
+    closed = folder / "trajectory_loop.txt"
+    return closed if closed.exists() else folder / "trajectory.txt"
+
+
 def gyro_check(folder, t, T):
     """Compare VO and gyro rotation over the same intervals, and find the clock lag."""
     gyro = np.loadtxt(folder / "gyro.csv", delimiter=",", skiprows=1)
@@ -80,11 +93,11 @@ def loop_check(folder, t, T):
     if not loops:
         print("no start and end frames show the same place, so drift is unknown")
         return
-    drift, turn = np.median([l[:2] for l in loops], axis=0)
-    low, high = np.percentile([l[0] for l in loops], [10, 90])
+    drift, turn = np.median([loop[:2] for loop in loops], axis=0)
+    low, high = np.percentile([loop[0] for loop in loops], [10, 90])
     print(f"drift: {drift:.3f} m ({100 * drift / length:.1f}% of path), {turn:.2f} deg; "
           f"median of {len(loops)} matches, 10-90%: {low:.3f}-{high:.3f} m")
-    best = max(loops, key=lambda l: l[2])
+    best = max(loops, key=lambda loop: loop[2])
     print(f"best match: {t[best[3]] - t[0]:.1f} s and {t[best[4]] - t[0]:.1f} s, "
           f"{best[2]} inliers, {best[0]:.3f} m")
 
@@ -93,7 +106,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sequence", type=Path)
     folder = parser.parse_args().sequence
-    times, poses = pose_matrices(folder / "trajectory.txt")
+    path = best_trajectory(folder)
+    print(f"evaluating {path.name}")
+    times, poses = pose_matrices(path)
     if (folder / "gyro.csv").exists():
         gyro_check(folder, times, poses)
     loop_check(folder, times, poses)
