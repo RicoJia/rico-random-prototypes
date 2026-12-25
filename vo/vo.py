@@ -34,6 +34,17 @@ class Camera:
         return np.column_stack([xu * self.K[0, 0] + self.K[0, 2],
                                 yu * self.K[1, 1] + self.K[1, 2]])
 
+    def undistortion_maps(self):
+        """Raw pixel to sample for each ideal pixel, by fixed-point inversion."""
+        width, height = self.size
+        x, y = np.meshgrid(np.arange(width), np.arange(height))
+        ideal = np.column_stack([x.ravel(), y.ravel()]).astype(float)
+        raw = ideal.copy()
+        for _ in range(10):
+            raw += ideal - self.undistort(raw)
+        raw = raw.reshape(height, width, 2).astype(np.float32)
+        return raw[..., 0], raw[..., 1]
+
 
 class Frame:
     def __init__(self, camera, orb, gray, depth):

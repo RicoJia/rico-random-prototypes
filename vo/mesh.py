@@ -14,38 +14,49 @@ import open3d as o3d
 
 import evaluate
 import mirrors
+import objects
 import vo
 
 TRUNCATION = 4.0  # voxels
+CROP_TRUNCATION = 0.005  # meters
 MIN_WEIGHT = 5.0  # views a surface needs before it is kept
-
-
-def undistortion_maps(camera, width, height):
-    """Raw pixel to sample for each ideal pixel, by fixed-point inversion."""
-    x, y = np.meshgrid(np.arange(width), np.arange(height))
-    ideal = np.column_stack([x.ravel(), y.ravel()]).astype(float)
-    raw = ideal.copy()
-    for _ in range(10):
-        raw += ideal - camera.undistort(raw)
-    raw = raw.reshape(height, width, 2).astype(np.float32)
-    return raw[..., 0], raw[..., 1]
 
 
 def main():
     parser = argparse.ArgumentParser(description="Fuse a sequence into a mesh")
     parser.add_argument("sequence", type=Path)
-    parser.add_argument("--voxel", type=float, default=0.015, help="voxel size in meters")
+    parser.add_argument("--voxel", type=float,
+                        help="voxel size in meters, default 0.015, or 0.012 with --detail")
+    parser.add_argument("--detail", action="store_true",
+                        help="finer and sharper, using the result of splat.py")
     parser.add_argument("--max-depth", type=float, default=3.5, help="ignore depth past this")
+    parser.add_argument("--filter-moving", action="store_true",
+                        help="leave out moving objects found by objects.py")
+    parser.add_argument("--crop", type=float, nargs=4, metavar=("X", "Y", "Z", "SIZE"),
+                        help="build only a box of SIZE meters around a point, finely, into "
+                             "crop.ply, from the result of splat.py --crop with the same box "
+                             "(implies --detail, voxel 0.001)")
     args = parser.parse_args()
     folder = args.sequence
+    args.detail = args.detail or args.crop is not None
+    voxel = args.voxel or (0.001 if args.crop else 0.012 if args.detail else 0.015)
+    # Keep the band around the surface wider than the depth noise.
+    truncation = max(TRUNCATION, CROP_TRUNCATION / voxel) if args.crop else TRUNCATION
+    moving = objects.MovingMask(folder) if args.filter_moving else None
 
     camera = vo.Camera(folder / "camera.json")
     files = {round(t, 6): (rgb, depth) for t, rgb, depth in vo.read_sequence(folder)}
     path = evaluate.best_trajectory(folder)
     print(f"using {path.name}")
     times, poses = evaluate.pose_matrices(path)
+    if args.detail:
+        import detail  # needs PyTorch
+        views = detail.SplatViews(folder / ("crop_views.npz" if args.crop else "splat_views.npz"))
+        speed = detail.speeds(times, poses)
+        poses = views.correct(times, poses)
+        gain, offset = views.even_out(times)
     height, width = cv2.imread(str(folder / files[round(times[0], 6)][0])).shape[:2]
-    maps = undistortion_maps(camera, width, height)
+    maps = camera.undistortion_maps()
     K = camera.K
     marked = mirrors.in_world(mirrors.load(folder), times, poses)
     if marked:
@@ -61,6 +72,8 @@ def main():
         rgb, depth = files[round(times[k], 6)]
         color = cv2.cvtColor(cv2.imread(str(folder / rgb)), cv2.COLOR_BGR2RGB)
         z = cv2.imread(str(folder / depth), cv2.IMREAD_UNCHANGED)
+        if moving:
+            z[moving.at(times[k], z.shape)] = 0
         color = cv2.remap(color, *maps, cv2.INTER_LINEAR)
         z = cv2.remap(z, *maps, cv2.INTER_NEAREST)
         # Depth smears across object edges; drop pixels next to a jump.
@@ -71,34 +84,84 @@ def main():
         kernel = np.ones((3, 3), np.uint8)
         jump = cv2.dilate(meters, kernel) - cv2.erode(meters, kernel)
         z[jump > 0.05 * meters] = 0
-        return color.astype(np.float32) / 255, z.astype(np.float32)
+        color = color.astype(np.float32) / 255
+        if args.detail:
+            color = (color - offset[k]) / gain[k]
+        return color, z.astype(np.float32)
+
+    order = range(len(times))
+    source = load
+    if args.crop:
+        # The splat's depth: finer than the measured one, and without its gaps up close.
+        index = {round(t, 6): k for k, t in enumerate(times)}
+        order = [index[round(t, 6)] for t in views.times]
+        poses[order] = views.poses
+        shape = detail.SplatDepth(folder / "crop_splat.ply", K, width, height)
+
+        def from_splat(k):
+            return load(k)[0], shape.depth(poses[k]) * depth_units
+
+        source = from_splat
 
     # The older ScalableTSDFVolume returns empty meshes in Open3D 0.20.
     volume = tgeo.VoxelBlockGrid(
         ("tsdf", "weight", "color"), (core.float32,) * 3, ((1), (1), (3)),
-        voxel_size=args.voxel, block_resolution=16, block_count=20000, device=device)
-    with ThreadPoolExecutor(4) as pool:
-        for start in range(0, len(times), 16):  # small batches bound memory
-            batch = range(start, min(start + 16, len(times)))
-            for (color, z), pose in zip(pool.map(load, batch), poses[batch]):
+        voxel_size=voxel, block_resolution=16, block_count=20000, device=device)
+    with ThreadPoolExecutor(8) as pool:
+        for start in range(0, len(order), 16):  # small batches bound memory
+            batch = order[start:start + 16]
+            for (color, z), pose in zip(pool.map(source, batch), poses[batch]):
                 color = tgeo.Image(core.Tensor(color)).to(device)
                 z = tgeo.Image(core.Tensor(z)).to(device)
                 extrinsics = core.Tensor(np.linalg.inv(pose))
                 blocks = volume.compute_unique_block_coordinates(
-                    z, intrinsics, extrinsics, depth_units, args.max_depth, TRUNCATION)
+                    z, intrinsics, extrinsics, depth_units, args.max_depth, truncation)
                 volume.integrate(blocks, z, color, intrinsics, intrinsics, extrinsics,
-                                 depth_units, args.max_depth, TRUNCATION)
+                                 depth_units, args.max_depth, truncation)
 
     # Extraction needs several times the volume's memory, too much for a laptop GPU.
-    mesh = volume.cpu().extract_triangle_mesh(weight_threshold=MIN_WEIGHT).to_legacy()
+    if core.cuda.is_available():
+        core.cuda.release_cache()  # moving the volume needs some room
+    volume = volume.cpu()
+    if core.cuda.is_available():
+        core.cuda.release_cache()
+    mesh = volume.extract_triangle_mesh(weight_threshold=MIN_WEIGHT).to_legacy()
+    del volume
     if not len(mesh.triangles):
         raise SystemExit("No surface was reconstructed")
     # Remove small floating fragments.
     labels, sizes, _ = mesh.cluster_connected_triangles()
     mesh.remove_triangles_by_mask(np.asarray(sizes)[np.asarray(labels)] < 500)
     mesh.remove_unreferenced_vertices()
+    if args.detail:
+        # Color has finer detail than the depth can measure, so add points between.
+        mesh = detail.subdivide(mesh)
     mesh.compute_vertex_normals()
-    out = folder / "mesh.ply"
+    if args.detail:
+        index = {round(t, 6): k for k, t in enumerate(times)}
+        keys = [index[round(t, 6)] for t in views.times]
+
+        surface = detail.Surface(mesh) if args.crop else None
+
+        def photo(i):
+            color, z = load(keys[i])
+            z *= camera.depth_scale
+            if surface:
+                # Close photos are the sharpest but lack depth, so use the mesh's own.
+                seen = surface.depth(poses[keys[i]], K, width, height).astype(np.float32)
+                seen[(z > 0) & (z < seen - 0.02)] = 0  # something is in front
+                if moving:
+                    seen[cv2.remap(moving.at(times[keys[i]], z.shape).astype(np.uint8),
+                                   *maps, cv2.INTER_NEAREST) > 0] = 0
+                z = seen
+            return color, z
+
+        colors, share = detail.color_points(
+            mesh.vertices, mesh.vertex_normals, mesh.vertex_colors, views, photo, K,
+            speed[keys], 0.003 if args.crop else detail.TOLERANCE)
+        mesh.vertex_colors = o3d.utility.Vector3dVector(colors.astype(np.float64))
+        print(f"{share:.0%} of points colored from their best photos")
+    out = folder / ("crop.ply" if args.crop else "mesh.ply")
     if not o3d.io.write_triangle_mesh(str(out), mesh):
         raise OSError(f"Could not write {out}")
     print(f"{out}: {len(mesh.vertices)} vertices, {len(mesh.triangles)} triangles, "

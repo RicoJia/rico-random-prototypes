@@ -2,7 +2,8 @@
 
 Walk with W A S D. The arrow keys move up and down and turn left and right.
 Shift+click two points to measure. Press M to mark mirrors: Shift+click the four corners of
-each one, then rerun mesh.py.
+each one, then rerun mesh.py. With --splat, G switches between the mesh and the Gaussian
+splat from splat.py; the ruler always measures on the mesh.
 """
 
 import argparse
@@ -29,7 +30,9 @@ Wheel: zoom    R: reset view
 Shift+click: place a point
 Backspace: undo
 C: clear measurements
-M: ruler / mirror mode"""
+M: ruler / mirror mode
+G: mesh / splat"""
+BACKGROUND = [0.15, 0.15, 0.15, 1]
 SPEED = 1.5  # meters per second
 TURN_SPEED = np.radians(60)  # per second
 RULER_COLOR = [1, 0.85, 0, 1]
@@ -42,8 +45,44 @@ MOVES = {KEY.W: (1, 0, 0), KEY.S: (-1, 0, 0), KEY.D: (0, 1, 0), KEY.A: (0, -1, 0
 TURNS = {KEY.LEFT: 1, KEY.RIGHT: -1}  # counterclockwise seen from above
 
 
-class Viewer:
+class SplatImage:
+    """Draws the Gaussian splat behind the 3D view, from the same camera."""
+
     def __init__(self, path):
+        import splat  # needs PyTorch and gsplat, which the mesh viewer does not
+        import torch
+
+        self.torch = torch
+        self.splat = splat.Splat.load(path)
+        self.last = None
+
+    def update(self, scene, frame):
+        """Redraw if the camera moved. Returns whether it did."""
+        view = np.asarray(scene.camera.get_view_matrix())
+        projection = np.asarray(scene.camera.get_projection_matrix())
+        width, height = frame.width, frame.height
+        now = (view.tobytes(), projection.tobytes(), width, height)
+        if now == self.last or min(width, height) < 1:
+            return False
+        self.last = now
+        pose = np.linalg.inv(view) @ np.diag([1.0, -1, -1, 1])  # to y down, z forward
+        K = np.array([[projection[0, 0] * width / 2, 0, width / 2],
+                      [0, projection[1, 1] * height / 2, height / 2], [0, 0, 1]])
+        torch = self.torch
+        with torch.no_grad():
+            pose, K = (torch.from_numpy(m).float().cuda() for m in (pose, K))
+            image = self.splat.render(pose[None], K, (width, height))[0][0]
+            # Open3D shows a background image as if it held linear light; undo that.
+            image = image.clamp(0, 1)
+            image = torch.where(image < 0.0031308, image * 12.92,
+                                1.055 * image.clamp(min=1e-6) ** (1 / 2.4) - 0.055)
+            image = image.mul(255).round().byte().cpu().numpy()
+        scene.set_background([0, 0, 0, 1], o3d.geometry.Image(np.ascontiguousarray(image)))
+        return True
+
+
+class Viewer:
+    def __init__(self, path, splat_path=None):
         mesh = o3d.io.read_triangle_mesh(str(path))
         if not len(mesh.triangles):
             raise SystemExit(f"No mesh in {path}")
@@ -74,7 +113,7 @@ class Viewer:
         self.window = gui.Application.instance.create_window(str(path), 1600, 900)
         self.widget = gui.SceneWidget()
         self.widget.scene = rendering.Open3DScene(self.window.renderer)
-        self.widget.scene.set_background([0.15, 0.15, 0.15, 1])
+        self.widget.scene.set_background(BACKGROUND)
         self.widget.scene.view.set_post_processing(False)  # keep the recorded colors
         self.widget.set_on_mouse(self.on_mouse)
         self.window.set_on_key(self.on_key)
@@ -82,6 +121,11 @@ class Viewer:
         material = rendering.MaterialRecord()
         material.shader = "defaultUnlit"  # the colors already contain the room's lighting
         self.widget.scene.add_geometry("mesh", mesh, material)
+
+        self.splat = SplatImage(splat_path) if splat_path else None
+        self.show_splat = False
+        if self.splat:
+            self.toggle_splat()
 
         em = self.window.theme.font_size
         self.panel = gui.Vert(0.5 * em, gui.Margins(em, em, em, em))
@@ -99,6 +143,13 @@ class Viewer:
         width = 15 * self.window.theme.font_size
         self.widget.frame = gui.Rect(r.x, r.y, r.width - width, r.height)
         self.panel.frame = gui.Rect(r.get_right() - width, r.y, width, r.height)
+
+    def toggle_splat(self):
+        self.show_splat = not self.show_splat
+        self.splat.last = None
+        self.widget.scene.show_geometry("mesh", not self.show_splat)
+        if not self.show_splat:
+            self.widget.scene.set_background(BACKGROUND)
 
     def reset_view(self):
         # Start where the recording did. The mesh frame is the first camera's:
@@ -119,12 +170,15 @@ class Viewer:
             self.pressed.clear()  # the key release goes to the other window
         steps = [MOVES[k] for k in self.pressed if k in MOVES]
         turn = sum(TURNS[k] for k in self.pressed if k in TURNS)
-        if not steps and not turn:
-            return False
+        if steps or turn:
+            self.walk(steps, turn, elapsed)
+        redrawn = self.show_splat and self.splat.update(self.widget.scene, self.widget.frame)
+        return bool(steps or turn or redrawn)
+
+    def walk(self, steps, turn, elapsed):
         speed = SPEED * (3 if KEY.LEFT_SHIFT in self.pressed else 1)
         step = np.sum(steps, axis=0) if steps else np.zeros(3)
         self.move(step * speed * elapsed, turn * TURN_SPEED * elapsed)
-        return True
 
     def move(self, step, turn=0.0):
         """Move by (forward, right, up) meters, keeping forward and right level,
@@ -219,6 +273,11 @@ class Viewer:
             self.points = []
         elif event.key == KEY.R:
             self.reset_view()
+        elif event.key == KEY.G:
+            if self.splat:
+                self.toggle_splat()
+            else:
+                self.message = "Run splat.py, then start\nview.py with --splat."
         elif event.key == KEY.M:
             if self.folder:
                 self.mirror_mode = not self.mirror_mode
@@ -267,6 +326,10 @@ class Viewer:
             label.color = gui.Color(*RULER_COLOR[:3])
             self.labels.append(label)
 
+        if self.points:
+            x, y, z = self.points[-1]
+            lines.append(f"Last point, for mesh.py --crop:\n{x:.3f} {y:.3f} {z:.3f}")
+
         self.draw_points("corner", self.corners, MIRROR_COLOR)
         if self.mirrors:
             world = mirrors.in_world(self.mirrors, self.times, self.poses)
@@ -291,13 +354,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("path", type=Path, help="a .ply file or a recording folder")
-    path = parser.parse_args().path
+    parser.add_argument("--splat", action="store_true",
+                        help="show the splat next to the mesh")
+    args = parser.parse_args()
+    path = args.path
     if path.is_dir():
         path = path / "mesh.ply"
     if not path.exists():
         raise SystemExit(f"{path} does not exist; run mesh.py first")
+    name = "crop_splat.ply" if path.name == "crop.ply" else "splat.ply"
+    sharp = path.parent / "crop_sharp.ply"  # from polish.py
+    if path.name == "crop.ply" and sharp.exists():
+        if sharp.stat().st_mtime > path.stat().st_mtime:
+            name = sharp.name
+    splat_path = path.parent / name if args.splat else None
+    if splat_path and not splat_path.exists():
+        raise SystemExit(f"{splat_path} does not exist; run splat.py first")
     gui.Application.instance.initialize()
-    viewer = Viewer(path)  # noqa: F841 - keep a reference while the app runs
+    viewer = Viewer(path, splat_path)  # noqa: F841 - keep a reference while the app runs
     gui.Application.instance.run()
 
 

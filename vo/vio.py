@@ -95,11 +95,13 @@ class Tracker:
             self.keep(good)
         self.gray = gray
 
-    def add_corners(self):
+    def add_corners(self, ignore=None):
         room = MAX_TRACKS - len(self.ids)
         if room <= 0:
             return
         mask = np.full(self.gray.shape, 255, np.uint8)
+        if ignore is not None:
+            mask[ignore] = 0
         for x, y in self.pixels:
             cv2.circle(mask, (int(x), int(y)), MIN_SPACING, 0, -1)
         corners = cv2.goodFeaturesToTrack(self.gray, room, 0.01, MIN_SPACING, mask=mask)
@@ -322,8 +324,13 @@ def main():
     parser.add_argument("sequence", type=Path, help="e.g. recordings/room1")
     parser.add_argument("--imu-lag-ms", type=float, default=-9,
                         help="IMU timestamp minus image timestamp (measured on room1)")
+    parser.add_argument("--filter-moving", action="store_true",
+                        help="ignore moving objects found by objects.py")
     args = parser.parse_args()
     folder = args.sequence
+    if args.filter_moving:
+        import objects  # imports this module, so not at the top
+        moving = objects.MovingMask(folder)
 
     camera = vo.Camera(folder / "camera.json")
     extrinsics = json.loads((folder / "camera.json").read_text())["color_to_imu"]
@@ -358,7 +365,12 @@ def main():
             blank_depth += 1
         if n:
             vio.predict(imu, t)
-        tracker.add_corners()
+        ignore = None
+        if args.filter_moving:
+            ignore = moving.at(t, gray.shape)
+            col, row = np.round(tracker.pixels).astype(int).T
+            tracker.keep(~ignore[row, col])
+        tracker.add_corners(ignore)
         if len(tracker.ids):
             trusted, count = vio.observe(
                 tracker.ids, camera.undistort(tracker.pixels.astype(np.float64)),
