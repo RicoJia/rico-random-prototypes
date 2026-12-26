@@ -34,9 +34,9 @@ def write_trajectory(path, times, poses):
 
 
 def best_trajectory(folder):
-    """The loop-closed trajectory if there is one, else the VIO one."""
-    closed = folder / "trajectory_loop.txt"
-    return closed if closed.exists() else folder / "trajectory.txt"
+    """The most refined trajectory there is: from align.py, else loop.py, else vio.py."""
+    paths = [folder / f"trajectory{name}.txt" for name in ("_aligned", "_loop", "")]
+    return next((path for path in paths if path.exists()), paths[-1])
 
 
 def gyro_check(folder, t, T):

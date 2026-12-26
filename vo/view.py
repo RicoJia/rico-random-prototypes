@@ -1,9 +1,12 @@
 """View a mesh, measure distances on it, and mark mirrors.
 
-Walk with W A S D. The arrow keys move up and down and turn left and right.
+Walk with W A S D. The arrow keys move up and down and turn left and right. Press F to fly
+along the filmed path, where the splat looks best.
 Shift+click two points to measure. Press M to mark mirrors: Shift+click the four corners of
 each one, then rerun mesh.py. With --splat, G switches between the mesh and the Gaussian
 splat from splat.py; the ruler always measures on the mesh.
+The point cloud from cloud.py is drawn as small disks. V colors them by how many readings
+each point has, and from how close.
 """
 
 import argparse
@@ -15,6 +18,7 @@ import numpy as np
 import open3d as o3d
 import open3d.visualization.gui as gui
 import open3d.visualization.rendering as rendering
+from scipy.ndimage import gaussian_filter1d
 
 import evaluate
 import mirrors
@@ -24,6 +28,7 @@ HELP = """W A S D: walk
 Up / Down: move up, down
 Left / Right: look left, right
 Hold Shift: move faster
+F: fly the filmed path
 Drag: look    Ctrl+drag: pan
 Wheel: zoom    R: reset view
 
@@ -31,10 +36,15 @@ Shift+click: place a point
 Backspace: undo
 C: clear measurements
 M: ruler / mirror mode
-G: mesh / splat"""
+G: mesh / splat
+V: photo colors / precision"""
+DISK_SIZE = 0.012  # meters; a little more than the spacing of the points, to close the gaps
+PRECISE, IMPRECISE = 0.002, 0.012  # meters of random error; the ends of the precision colors
 BACKGROUND = [0.15, 0.15, 0.15, 1]
 SPEED = 1.5  # meters per second
 TURN_SPEED = np.radians(60)  # per second
+FLIGHT_STEP = 0.05  # seconds between the points of the filmed path
+FLIGHT_SMOOTHING = 0.7  # seconds, to take out the shaking of the hand
 RULER_COLOR = [1, 0.85, 0, 1]
 MIRROR_COLOR = [0, 0.9, 1, 1]
 HANDLED = gui.Widget.EventCallbackResult.CONSUMED
@@ -81,11 +91,58 @@ class SplatImage:
         return True
 
 
+def load_disks(path):
+    """A small square along the surface for every point of a cloud, as one mesh, and its
+    colors by precision (None if the file has none)."""
+    cloud = o3d.t.io.read_point_cloud(str(path))
+    if not len(cloud.point) or "normals" not in cloud.point:
+        raise SystemExit(f"No mesh, and no points with normals, in {path}")
+    points, normals = cloud.point.positions.numpy(), cloud.point.normals.numpy()
+    count = len(points)
+    # Two directions along the surface, starting from the axis furthest from the normal.
+    axis = np.eye(3, dtype=np.float32)[abs(normals).argmin(1)]
+    right = np.cross(normals, axis)
+    right *= DISK_SIZE / 2 / np.linalg.norm(right, axis=1, keepdims=True)
+    up = np.cross(normals, right)
+    corners = np.stack([points - right - up, points + right - up,
+                        points + right + up, points - right + up], 1).reshape(-1, 3)
+    first = 4 * np.arange(count, dtype=np.int32)[:, None, None]
+    triangles = (first + np.array([[0, 1, 2], [0, 2, 3]], np.int32)).reshape(-1, 3)
+    mesh = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(corners.astype(np.float64)),
+                                     o3d.utility.Vector3iVector(triangles))
+    mesh.vertex_colors = o3d.utility.Vector3dVector(
+        np.repeat(cloud.point.colors.numpy() / 255.0, 4, axis=0))
+    if "uncertainty" not in cloud.point:
+        return mesh, None
+    level = np.log(cloud.point.uncertainty.numpy()[:, 0] / PRECISE) / np.log(IMPRECISE / PRECISE)
+    level = (np.clip(level, 0, 1) * 255).astype(np.uint8)
+    # From blue, precise, over green to red.
+    ramp = cv2.applyColorMap(np.arange(256, dtype=np.uint8)[:, None], cv2.COLORMAP_TURBO)
+    ramp = ramp.reshape(256, 3)[:, ::-1]
+    return mesh, o3d.utility.Vector3dVector(np.repeat(ramp[level] / 255.0, 4, axis=0))
+
+
+def filmed_path(times, poses, skip):
+    """Camera positions and viewing directions every FLIGHT_STEP seconds, smoothed, without
+    the first skip seconds."""
+    even_times = np.arange(times[0] + skip, times[-1], FLIGHT_STEP)
+
+    def smooth(values):
+        even = np.column_stack([np.interp(even_times, times, v) for v in values.T])
+        return gaussian_filter1d(even, FLIGHT_SMOOTHING / FLIGHT_STEP, axis=0, mode="nearest")
+
+    forward = smooth(poses[:, :3, 2])
+    return smooth(poses[:, :3, 3]), forward / np.linalg.norm(forward, axis=1, keepdims=True)
+
+
 class Viewer:
     def __init__(self, path, splat_path=None):
         mesh = o3d.io.read_triangle_mesh(str(path))
+        self.other_colors = None  # of the mesh, by precision
         if not len(mesh.triangles):
-            raise SystemExit(f"No mesh in {path}")
+            mesh, self.other_colors = load_disks(path)
+        self.mesh = mesh if self.other_colors else None
+        self.show_precision = False
         self.bounds = mesh.get_axis_aligned_bounding_box()
         self.rays = o3d.t.geometry.RaycastingScene()
         self.rays.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
@@ -94,12 +151,26 @@ class Viewer:
         self.folder = path.parent if (path.parent / "trajectory.txt").exists() else None
         self.up = np.array([0, -1.0, 0])
         self.mirrors = []
+        self.path_points, self.path_forward = np.zeros((1, 3)), np.array([[0, 0, 1.0]])
+        self.flight = None  # seconds along the filmed path while flying it
         if self.folder:
             self.times, self.poses = evaluate.pose_matrices(evaluate.best_trajectory(self.folder))
             self.camera = vo.Camera(self.folder / "camera.json")
             self.mirrors = mirrors.load(self.folder)
             if (self.folder / "accel.csv").exists():
                 self.up = vo.up_direction(self.folder, self.times[0])
+            # Since the splat knows nothing about the seconds splat.py left out, skip them.
+            views = self.folder / ("crop_views.npz" if path.name == "crop.ply"
+                                   else "splat_views.npz")
+            skip = 0
+            if views.exists():
+                import detail  # needs PyTorch
+                views = detail.SplatViews(views)
+                skip = views.skip
+                if path.name != "cloud_clean.ply":  # the splat and mesh follow the splat's path
+                    self.poses = views.correct(self.times, self.poses)
+            if self.times[-1] - self.times[0] > skip + FLIGHT_STEP:
+                self.path_points, self.path_forward = filmed_path(self.times, self.poses, skip)
 
         self.points = []
         self.corners = []  # of the mirror being marked
@@ -118,9 +189,7 @@ class Viewer:
         self.widget.set_on_mouse(self.on_mouse)
         self.window.set_on_key(self.on_key)
         self.window.set_on_tick_event(self.on_tick)
-        material = rendering.MaterialRecord()
-        material.shader = "defaultUnlit"  # the colors already contain the room's lighting
-        self.widget.scene.add_geometry("mesh", mesh, material)
+        self.add_mesh(mesh)
 
         self.splat = SplatImage(splat_path) if splat_path else None
         self.show_splat = False
@@ -144,6 +213,20 @@ class Viewer:
         self.widget.frame = gui.Rect(r.x, r.y, r.width - width, r.height)
         self.panel.frame = gui.Rect(r.get_right() - width, r.y, width, r.height)
 
+    def add_mesh(self, mesh):
+        material = rendering.MaterialRecord()
+        material.shader = "defaultUnlit"  # the colors already contain the room's lighting
+        self.widget.scene.add_geometry("mesh", mesh, material)
+
+    def toggle_precision(self):
+        self.show_precision = not self.show_precision
+        shown = self.mesh.vertex_colors
+        self.mesh.vertex_colors, self.other_colors = self.other_colors, o3d.utility.Vector3dVector(
+            np.array(shown))
+        self.widget.scene.remove_geometry("mesh")
+        self.add_mesh(self.mesh)
+        self.widget.scene.show_geometry("mesh", not self.show_splat)
+
     def toggle_splat(self):
         self.show_splat = not self.show_splat
         self.splat.last = None
@@ -152,10 +235,11 @@ class Viewer:
             self.widget.scene.set_background(BACKGROUND)
 
     def reset_view(self):
-        # Start where the recording did. The mesh frame is the first camera's:
+        # Start where the filmed path does. The mesh frame is the first camera's:
         # x right, y down, z forward.
+        self.flight = None
         self.widget.setup_camera(60, self.bounds, [0, 0, 2])
-        self.look(np.zeros(3), np.array([0, 0, 1.0]))
+        self.look(self.path_points[0], self.path_forward[0])
 
     def look(self, eye, forward):
         # Turn about a point just ahead, so dragging looks around instead of orbiting.
@@ -171,9 +255,32 @@ class Viewer:
         steps = [MOVES[k] for k in self.pressed if k in MOVES]
         turn = sum(TURNS[k] for k in self.pressed if k in TURNS)
         if steps or turn:
+            self.flight = None
             self.walk(steps, turn, elapsed)
+        elif self.flight is not None:
+            self.fly(elapsed)
         redrawn = self.show_splat and self.splat.update(self.widget.scene, self.widget.frame)
-        return bool(steps or turn or redrawn)
+        return bool(steps or turn or redrawn or self.flight is not None)
+
+    def toggle_flight(self):
+        """Stop the flight, or start it from the filmed spot nearest to the camera."""
+        if self.flight is not None:
+            self.flight = None
+            return
+        view = np.linalg.inv(np.asarray(self.widget.scene.camera.get_view_matrix()))
+        distances = np.linalg.norm(self.path_points - view[:3, 3], axis=1)
+        self.flight = distances.argmin() * FLIGHT_STEP
+
+    def fly(self, elapsed):
+        self.flight += elapsed
+        place = self.flight / FLIGHT_STEP
+        i = int(place)
+        if i + 1 >= len(self.path_points):
+            self.flight = None
+            return
+        part = place - i
+        self.look((1 - part) * self.path_points[i] + part * self.path_points[i + 1],
+                  (1 - part) * self.path_forward[i] + part * self.path_forward[i + 1])
 
     def walk(self, steps, turn, elapsed):
         speed = SPEED * (3 if KEY.LEFT_SHIFT in self.pressed else 1)
@@ -213,6 +320,8 @@ class Viewer:
         return origin + distance * direction if np.isfinite(distance) else None
 
     def on_mouse(self, event):
+        if event.type in (gui.MouseEvent.Type.BUTTON_DOWN, gui.MouseEvent.Type.WHEEL):
+            self.flight = None
         shift = event.is_modifier_down(gui.KeyModifier.SHIFT)
         if not shift or not event.is_button_down(gui.MouseButton.LEFT):
             return IGNORED
@@ -273,11 +382,18 @@ class Viewer:
             self.points = []
         elif event.key == KEY.R:
             self.reset_view()
+        elif event.key == KEY.F:
+            self.toggle_flight()
         elif event.key == KEY.G:
             if self.splat:
                 self.toggle_splat()
             else:
                 self.message = "Run splat.py, then start\nview.py with --splat."
+        elif event.key == KEY.V:
+            if self.mesh:
+                self.toggle_precision()
+            else:
+                self.message = "Precision is only known for\ncloud_clean.ply, from cloud.py."
         elif event.key == KEY.M:
             if self.folder:
                 self.mirror_mode = not self.mirror_mode
@@ -343,6 +459,8 @@ class Viewer:
             status = "RULER MODE"
             if len(self.points) % 2:
                 status += "\nPick the second point"
+        if self.show_precision:
+            status += "\nBlue: many close readings\nRed: few or far readings"
         parts = [status, self.message, f"Mirrors marked: {len(self.mirrors)}",
                  "Measurements\n" + ("\n".join(lines) or "none yet")]
         self.readout.text = "\n\n".join(p for p in parts if p)
@@ -356,18 +474,21 @@ def main():
     parser.add_argument("path", type=Path, help="a .ply file or a recording folder")
     parser.add_argument("--splat", action="store_true",
                         help="show the splat next to the mesh")
+    parser.add_argument("--splat-file", type=Path, metavar="FILE",
+                        help="show this splat instead of the recording's own")
     args = parser.parse_args()
     path = args.path
     if path.is_dir():
         path = path / "mesh.ply"
     if not path.exists():
-        raise SystemExit(f"{path} does not exist; run mesh.py first")
+        maker = "cloud.py" if path.name == "cloud_clean.ply" else "mesh.py"
+        raise SystemExit(f"{path} does not exist; run {maker} first")
     name = "crop_splat.ply" if path.name == "crop.ply" else "splat.ply"
     sharp = path.parent / "crop_sharp.ply"  # from polish.py
     if path.name == "crop.ply" and sharp.exists():
         if sharp.stat().st_mtime > path.stat().st_mtime:
             name = sharp.name
-    splat_path = path.parent / name if args.splat else None
+    splat_path = args.splat_file or (path.parent / name if args.splat else None)
     if splat_path and not splat_path.exists():
         raise SystemExit(f"{splat_path} does not exist; run splat.py first")
     gui.Application.instance.initialize()

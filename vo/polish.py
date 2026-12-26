@@ -199,7 +199,8 @@ def main():
 
     start = time.time()
     data = np.load(folder / "crop_views.npz")
-    views = splat.Views(folder, int(data["images"]), args.filter_moving, data["crop"].tolist())
+    views = splat.Views(folder, int(data["images"]), args.filter_moving, data["crop"].tolist(),
+                        float(data.get("skip", 0)))
     if not np.array_equal(views.times[views.train], data["times"]):
         raise SystemExit("The trajectory changed; run splat.py and mesh.py --crop again")
     mesh = Mesh(folder / "crop.ply")

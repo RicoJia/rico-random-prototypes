@@ -49,19 +49,21 @@ class Views:
     main memory, which leaves the GPU's for Gaussians.
 
     With crop (center and size of a box), only images that show the box are used, and they
-    start from the poses of an earlier run without it."""
+    start from the poses of an earlier run without it. Images from the first `skip` seconds
+    are left out."""
 
-    def __init__(self, folder, count, filter_moving=False, crop=None):
+    def __init__(self, folder, count, filter_moving=False, crop=None, skip=0):
         camera = vo.Camera(folder / "camera.json")
         self.size = camera.size
         times, poses = evaluate.pose_matrices(evaluate.best_trajectory(folder))
         self.start = poses
-        able = np.arange(len(times))
+        able = np.flatnonzero(times - times[0] >= skip)
         if crop:
             poses = detail.SplatViews(folder / "splat_views.npz").correct(times, poses)
             x, y, z = np.einsum("kji,kj->ki", poses[:, :3, :3], crop[:3] - poses[:, :3, 3]).T
             u, v = x / z * camera.K[0, 0], y / z * camera.K[1, 1]
-            able = able[(z > 0.1) & (abs(u) < self.size[0] / 2) & (abs(v) < self.size[1] / 2)]
+            shown = (z > 0.1) & (abs(u) < self.size[0] / 2) & (abs(v) < self.size[1] / 2)
+            able = able[shown[able]]
         files = {round(t, 6): (rgb, depth) for t, rgb, depth in vo.read_sequence(folder)}
         files = [files[round(t, 6)] for t in times]
         maps = camera.undistortion_maps()
@@ -454,6 +456,9 @@ def main():
     parser.add_argument("--max-gaussians", type=int, default=1_000_000)
     parser.add_argument("--filter-moving", action="store_true",
                         help="ignore moving objects found by objects.py")
+    parser.add_argument("--start", type=float, default=0, metavar="SECONDS",
+                        help="skip the photos before this, if their camera poses are off; "
+                             "mesh.py --detail then skips them too")
     parser.add_argument("--crop", type=float, nargs=4, metavar=("X", "Y", "Z", "SIZE"),
                         help="after a run without it: spend the detail on a box of SIZE "
                              "meters around a point; writes crop_splat.ply, crop_views.npz")
@@ -462,11 +467,13 @@ def main():
     out = args.sequence / f"{prefix}splat.ply"
 
     start = time.time()
-    views = Views(args.sequence, args.images, args.filter_moving, args.crop)
+    views = Views(args.sequence, args.images, args.filter_moving, args.crop, args.start)
     print(f"{len(views.train)} training images, {len(views.test)} held out")
     steps = args.steps or max(7000, PASSES * len(views.train))
     splat, *fitted = train(views, steps, args.max_gaussians)
-    more = {"crop": args.crop, "images": args.images} if args.crop else {}
+    more = {"skip": args.start}
+    if args.crop:
+        more |= {"crop": args.crop, "images": args.images}
     save_views(args.sequence / f"{prefix or 'splat_'}views.npz", views, views.train, *fitted,
                **more)
     results, pairs = score(splat, views)

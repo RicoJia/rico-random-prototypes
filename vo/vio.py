@@ -32,7 +32,7 @@ BASELINE = 0.095  # D455 stereo baseline in meters; models depth noise as dispar
 PIXEL_SIGMA = 1.0
 DISPARITY_SIGMA = 0.2
 GATE_PX = 12.0  # tracks further than this from the IMU prediction are dropped
-MIN_DEPTH_COVERAGE = 0.4  # emptier depth images are mostly wrong values; ignore them
+MIN_DEPTH_COVERAGE = 0.05  # emptier depth images are mostly wrong values; ignore them
 MIN_VISION = 10  # fewer observations than this counts as a vision dropout
 
 
@@ -383,11 +383,13 @@ def main():
         vio.optimize()
 
     evaluate.write_trajectory(folder / "trajectory.txt", vio.times, vio.trajectory())
-    # Any loop closure was computed from the old trajectory.
-    (folder / "trajectory_loop.txt").unlink(missing_ok=True)
+    # Any refinement was computed from the old trajectory.
+    for name in ("trajectory_loop.txt", "trajectory_aligned.txt"):
+        (folder / name).unlink(missing_ok=True)
 
     print(f"{len(vio.times)} keyframes, {len(vio.landmarks)} landmarks, "
-          f"median {np.median(counts):.0f} observations per keyframe, {blank_depth} keyframes without usable depth")
+          f"median {np.median(counts):.0f} observations per keyframe, "
+          f"{blank_depth} keyframes without usable depth")
     for a, b in dropouts(vio.times[1:], counts):
         print(f"IMU only from {a - start:.1f} to {b - start:.1f} s")
     print(f"accel bias {vio.bias.accelerometer().round(3)} m/s^2, "

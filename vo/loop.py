@@ -187,6 +187,8 @@ def main():
     cross_check(T, loops, t, up)
     corrected = optimize(T, loops, up)
     evaluate.write_trajectory(folder / "trajectory_loop.txt", t, corrected)
+    # Any alignment was computed from the old trajectory.
+    (folder / "trajectory_aligned.txt").unlink(missing_ok=True)
     moved = np.linalg.norm(corrected[:, :3, 3] - T[:, :3, 3], axis=1)
     print(f"largest correction {moved.max():.2f} m, at {t[moved.argmax()] - t[0]:.0f} s")
 

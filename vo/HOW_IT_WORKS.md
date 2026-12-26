@@ -7,13 +7,14 @@ walk through and measure. This doc has three parts:
 2. [What we found](#part-2-what-we-found): what limits the quality, with numbers.
 3. [Problems and how we solved them](#part-3-problems-and-how-we-solved-them).
 
-The commands are in [README.md](README.md). The numbers come from three recordings:
+The commands are in [README.md](README.md). The numbers come from four recordings:
 
 | Recording | What it shows | Length | Camera path |
 |---|---|---|---|
 | `room2` | one room | 53 s | 3.2 m |
 | `room1` | a whole-house walk | 247 s | 52 m |
 | `gingerbread_house` | two gingerbread houses on a counter, with people walking by | 66 s | 6.5 m |
+| `house` | another whole-house walk, at night, with people around | 262 s | 66 m |
 
 ## Part 1: How it works
 
@@ -23,12 +24,15 @@ flowchart TD
     path --> moving["3. Leave out what moves<br/>objects.py (optional)"]
     moving -- "run vio.py again" --> path
     path --> loop["4. Recognize places seen twice<br/>loop.py"]
-    loop --> mesh["5. Merge depth into a surface<br/>mesh.py"]
-    loop --> splat["6. Train a photo-like model<br/>splat.py"]
+    loop --> align["4b. Line up photos and surfaces<br/>align.py"]
+    align --> cloud["5b. Collect measured points<br/>cloud.py (optional)"]
+    align --> mesh["5. Merge depth into a surface<br/>mesh.py"]
+    align --> splat["6. Train a photo-like model<br/>splat.py"]
     splat --> detail["7. Sharpen the surface<br/>mesh.py --detail"]
     splat --> crop["8. Rebuild one object finely<br/>--crop, polish.py"]
     mesh --> view["9. Walk, measure, mark mirrors<br/>view.py"]
     detail --> view
+    cloud --> view
     crop --> view
 ```
 
@@ -108,6 +112,25 @@ back to a place, we match the new image with the old one directly and correct th
 
 The result is `trajectory_loop.txt`. `evaluate.py` then measures the drift that is left.
 
+### 4b. Line up photos and surfaces (`align.py`)
+
+Loop closure uses a few hundred corners per match, so places seen twice still sit 1 to 5 cm apart.
+Therefore we now compare whole pictures and whole surfaces:
+
+1. **Compare photos of the same place.** We redraw one photo from the other's position using its
+   depth, and measure how far each patch is off (optical flow). This is sharp along a wall, but
+   weak toward it.
+2. **Compare surfaces.** At the same time we join every 3 seconds of depth into a small map
+   (a submap), and slide overlapping maps onto each other (point-to-plane ICP). This is sharp
+   toward a wall, but blind along it: a corridor fits just as well 9 cm further on. So a direction
+   counts only if at least 4% of the surface faces it.
+3. **Solve for the path that fits both**, together with the motion from the earlier steps and
+   gravity. Then we repeat from the new path, three rounds in total.
+4. **Check on photos we held back.** 15% of the photo pairs never enter the solve. If they don't
+   line up better than before, nothing is written.
+
+The result is `trajectory_aligned.txt`, which every later step uses.
+
 ### 5. Merge the depth into one surface (`mesh.py`)
 
 Next we divide space into 1.5 cm cells. For each depth image, each cell near a surface records
@@ -119,6 +142,22 @@ depth, where the camera blends the front and the back. Afterwards we keep only s
 enough views behind them (a weight of 5), and remove loose pieces under 500 triangles.
 
 The result is `mesh.ply`, which has the right shape but soft color.
+
+### 5b. Collect the measured points (`cloud.py`, optional)
+
+The mesh hides how well each spot was measured, so `cloud.py` also makes a plain point cloud from
+the depth alone:
+
+1. First we average all readings in each 1 cm cell. Since the noise grows with the square of the
+   distance, a reading from 1 m counts 16 times more than one from 2 m.
+2. Then we drop points that fewer than 4 photos saw, or that photos often saw through. A photo
+   sees through a point only if everything around that pixel is further away, which protects
+   thin things such as chair legs.
+3. Next, where the points within 6 cm form a flat patch, we move them onto it. This joins the
+   layers of a wall seen at different times, and leaves edges alone.
+4. Finally we merge the points per cell again and remove loose specks.
+
+The result is `cloud_clean.ply`. Its gaps are real: the camera never measured those places well.
 
 ### 6. Train a photo-like model (`splat.py`, optional)
 
@@ -166,10 +205,32 @@ houses:
 
 We get `crop.ply` for measuring and `crop_sharp.ply` for looking.
 
+### 8b. Fill the holes (`fill.py`, optional)
+
+The mesh only uses depth up to 3.5 m, because the noise grows with the square of the distance.
+In a large house that leaves high walls and far rooms black, so `fill.py` adds rougher surface
+there and writes `filled.ply`:
+
+1. First we compare far readings with the mesh, and subtract how much too far they read.
+2. Then we fuse depth up to 8 m into 3 cm voxels, where a reading at 6 m counts 1,296 times less
+   than one at 1 m. Where the camera read nothing, we use the splat's depth up to 3.5 m.
+3. Next the photos vote on every new triangle. It stays only if it fills a hole more than 3 times
+   as often as it hides something the camera saw behind it, because fused noise also makes
+   surface that isn't there.
+4. Finally we color what is left from the photos, and add it to the mesh.
+
+In `house`, seen from 37 photos along the walk that took no part in this, the black
+share fell from 18.1% to 3.7%. New surface hides good surface by more than 10 cm in 0.4% of
+the view.
+
 ### 9. Walk through it and measure (`view.py`)
 
 Finally we walk through the model with the keyboard, and Shift+click two points to measure
 between them. **G** switches between the mesh and the splat, but the ruler always uses the mesh.
+Because the splat only looks right near the places and directions we filmed, **F** flies along
+the filmed path, starting from the filmed spot nearest to us.
+For `cloud_clean.ply`, **V** colors each point from blue (many close readings) to red (few or far
+ones). That leaves out the error of the path itself, so blue does not mean exact.
 A mirror looks like a window into a second room, so we can mark its four corners, and `mesh.py`
 then replaces the fake room with a flat panel.
 
@@ -197,6 +258,35 @@ The two `room1` rows are a harder test: we left that place out of the correction
 to check. The other two rows use matches between the start and the end of the recording, which
 `loop.py` may also have used, so they show how well the path fits rather than an independent
 accuracy.
+
+### Photos and surfaces have to be lined up together
+
+Tested on `house`, a walk through a whole house, at places seen again at least 10 seconds
+later. "Picture" is how far photos kept out of the solve are shifted, "surface" is the gap between
+two measurements of the same surface:
+
+| Path | Picture | Surface |
+|---|---|---|
+| `vio.py` | 33 mm | 19.9 mm |
+| `loop.py` | 19 mm | 10.6 mm |
+| Corrected while training the splat | 12 mm | 9.2 mm |
+| Surfaces alone, from the `loop.py` path | 17 mm | 6.5 mm |
+| `align.py`, both together | 9 mm | 7.3 mm |
+
+Surfaces alone win on their own score, while the pictures slide. In `room1`, the picture shift
+of the held-back pairs fell from 10.0 to 4.4 mm.
+
+We also hid every match between two visits, to see if the rest of the walk brings them together.
+Once it did (18.3 to 10.5 mm) and once it did not (14.2 to 25.6 mm). So a place is only lined up
+well if the camera recognizably came back to it.
+
+Flat walls seen on several visits went from 26 to 23 mm thick in the raw depth. Walls seen once are
+already about 19 mm thick from the camera's own noise, which only averaging removes: in
+`cloud_clean.ply` they are about 10 mm.
+
+Rebuilding everything on the new path helped the mesh, but not the splat. The mesh now sits 14.6 mm
+(median) from the camera's depth within 3 m, instead of 17.6 mm. The splat scores the same on 50 photos
+kept out of training (25.48 dB both times), because its training already corrected the poses it needs.
 
 ### Depth helps the shape, not the picture
 
@@ -274,7 +364,9 @@ These follow the same order as the steps in Part 1.
 3. **Depth cut out while the camera sat still.** In our first recording, 78 of 504 keyframes had
    no usable depth. We suspect the camera's auto exposure, but couldn't reproduce it. So
    `record.py` now warns when under 40% of the pixels have depth, and `vio.py` ignores the depth
-   in those images.
+   in images that are nearly empty (under 5%). That limit used to be 40% as well, but
+   `gingerbread_house2` was filmed so close that most images fell below it for 20 s, and
+   `vio.py` crashed. With 5% it gets through, and the `room1` path stays exactly the same.
 
 ### Camera path
 

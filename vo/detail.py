@@ -25,12 +25,19 @@ class SplatViews:
         if not path.exists():
             raise SystemExit("--detail needs splat.py to be run first")
         data = np.load(path)
-        self.times, self.poses, self.change = data["times"], data["poses"], data["change"]
+        self.times, self.poses = data["times"], data["poses"]
         self.exposure, self.shutter = data["exposure"], data["shutter"]
+        self.skip = float(data.get("skip", 0))  # seconds left out at the start
 
     def correct(self, times, poses):
-        """Apply the corrections to every pose, blending between the splat's photos."""
-        change = np.column_stack([np.interp(times, self.times, c) for c in self.change.T])
+        """Move every pose onto the splat's path, blending between its photos.
+
+        The path may have been refined after the splat was trained. Everything built from the
+        splat still follows the splat's own path, so that they line up."""
+        nearest = abs(times[:, None] - self.times).argmin(0)
+        change = np.linalg.inv(poses[nearest]) @ self.poses
+        change = np.array([[*cv2.Rodrigues(c[:3, :3])[0].ravel(), *c[:3, 3]] for c in change])
+        change = np.column_stack([np.interp(times, self.times, c) for c in change.T])
         steps = np.tile(np.eye(4), (len(times), 1, 1))
         for step, c in zip(steps, change):
             step[:3, :3] = cv2.Rodrigues(c[:3])[0]

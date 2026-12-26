@@ -1,6 +1,6 @@
 """Fuse depth and color along the trajectory into mesh.ply (TSDF fusion).
 
-Uses trajectory_loop.txt when loop.py has written one, else trajectory.txt.
+Uses the most refined trajectory there is.
 Mirrors marked in view.py become flat surfaces.
 """
 
@@ -20,6 +20,51 @@ import vo
 TRUNCATION = 4.0  # voxels
 CROP_TRUNCATION = 0.005  # meters
 MIN_WEIGHT = 5.0  # views a surface needs before it is kept
+BLOCK = 16  # voxels along each side of a block
+SLAB_BLOCKS = 15000  # blocks turned into surface at a time
+ATTRIBUTES = ("tsdf", "weight", "color"), (o3d.core.float32,) * 3, ((1), (1), (3))
+
+
+def extract(volume, voxel):
+    """Turn a voxel grid into a triangle mesh, one slab at a time.
+
+    Open3D crashes on a grid the size of a house. Each slab is extracted with one more layer
+    of blocks on both sides, so its surface continues into the next slab. Every triangle is
+    kept only in the slab that holds its middle."""
+    core = o3d.core
+    table = volume.hashmap()
+    active = table.active_buf_indices().to(core.int64)
+    keys = table.key_tensor()[active]
+    position = keys.numpy()
+    if not len(position):
+        return o3d.geometry.TriangleMesh()
+    axis = int(np.ptp(position, axis=0).argmax())
+    layer = position[:, axis]
+    edges, blocks = [layer.min()], 0
+    for k, count in enumerate(np.bincount(layer - layer.min())):
+        if blocks and blocks + count > SLAB_BLOCKS:
+            edges.append(layer.min() + k)
+            blocks = 0
+        blocks += count
+    edges.append(layer.max() + 1)
+
+    mesh = o3d.geometry.TriangleMesh()
+    for low, high in zip(edges[:-1], edges[1:]):
+        near = core.Tensor(np.flatnonzero((layer >= low - 1) & (layer <= high)))
+        slab = o3d.t.geometry.VoxelBlockGrid(
+            *ATTRIBUTES, voxel_size=voxel, block_resolution=BLOCK, block_count=len(near) + 1,
+            device=volume.hashmap().device)
+        slab.hashmap().insert(
+            keys[near], [volume.attribute(name)[active[near]] for name in ATTRIBUTES[0]])
+        part = slab.extract_triangle_mesh(weight_threshold=MIN_WEIGHT).to_legacy()
+        if not len(part.triangles):
+            continue
+        middle = np.asarray(part.vertices)[np.asarray(part.triangles), axis].mean(1)
+        size = voxel * BLOCK
+        part.remove_triangles_by_mask((middle < low * size) | (middle >= high * size))
+        part.remove_unreferenced_vertices()
+        mesh += part
+    return mesh.remove_duplicated_vertices()  # joins the slabs
 
 
 def main():
@@ -64,7 +109,6 @@ def main():
     x, y = np.meshgrid(np.arange(width), np.arange(height))
     rays = np.dstack([(x - K[0, 2]) / K[0, 0], (y - K[1, 2]) / K[1, 1], np.ones_like(x)])
     core, tgeo = o3d.core, o3d.t.geometry
-    device = core.Device("CUDA:0" if core.cuda.is_available() else "CPU:0")
     intrinsics = core.Tensor(K)
     depth_units = 1 / camera.depth_scale
 
@@ -89,7 +133,7 @@ def main():
             color = (color - offset[k]) / gain[k]
         return color, z.astype(np.float32)
 
-    order = range(len(times))
+    order = np.flatnonzero(times - times[0] >= views.skip) if args.detail else range(len(times))
     source = load
     if args.crop:
         # The splat's depth: finer than the measured one, and without its gaps up close.
@@ -103,21 +147,35 @@ def main():
 
         source = from_splat
 
-    # The older ScalableTSDFVolume returns empty meshes in Open3D 0.20.
-    volume = tgeo.VoxelBlockGrid(
-        ("tsdf", "weight", "color"), (core.float32,) * 3, ((1), (1), (3)),
-        voxel_size=voxel, block_resolution=16, block_count=20000, device=device)
-    with ThreadPoolExecutor(8) as pool:
-        for start in range(0, len(order), 16):  # small batches bound memory
-            batch = order[start:start + 16]
-            for (color, z), pose in zip(pool.map(source, batch), poses[batch]):
-                color = tgeo.Image(core.Tensor(color)).to(device)
-                z = tgeo.Image(core.Tensor(z)).to(device)
-                extrinsics = core.Tensor(np.linalg.inv(pose))
-                blocks = volume.compute_unique_block_coordinates(
-                    z, intrinsics, extrinsics, depth_units, args.max_depth, truncation)
-                volume.integrate(blocks, z, color, intrinsics, intrinsics, extrinsics,
-                                 depth_units, args.max_depth, truncation)
+    def fuse(device):
+        # The older ScalableTSDFVolume returns empty meshes in Open3D 0.20.
+        volume = tgeo.VoxelBlockGrid(
+            *ATTRIBUTES, voxel_size=voxel, block_resolution=BLOCK, block_count=20000,
+            device=device)
+        with ThreadPoolExecutor(8) as pool:
+            for start in range(0, len(order), 16):  # small batches bound memory
+                batch = order[start:start + 16]
+                for (color, z), pose in zip(pool.map(source, batch), poses[batch]):
+                    color = tgeo.Image(core.Tensor(color)).to(device)
+                    z = tgeo.Image(core.Tensor(z)).to(device)
+                    extrinsics = core.Tensor(np.linalg.inv(pose))
+                    blocks = volume.compute_unique_block_coordinates(
+                        z, intrinsics, extrinsics, depth_units, args.max_depth, truncation)
+                    volume.integrate(blocks, z, color, intrinsics, intrinsics, extrinsics,
+                                     depth_units, args.max_depth, truncation)
+        return volume
+
+    volume = None
+    if core.cuda.is_available():
+        try:
+            volume = fuse(core.Device("CUDA:0"))
+        except RuntimeError as error:
+            if "out of memory" not in str(error):
+                raise
+            print("too large for the GPU, using main memory instead (slower)", flush=True)
+            core.cuda.release_cache()
+    if volume is None:
+        volume = fuse(core.Device("CPU:0"))
 
     # Extraction needs several times the volume's memory, too much for a laptop GPU.
     if core.cuda.is_available():
@@ -125,7 +183,7 @@ def main():
     volume = volume.cpu()
     if core.cuda.is_available():
         core.cuda.release_cache()
-    mesh = volume.extract_triangle_mesh(weight_threshold=MIN_WEIGHT).to_legacy()
+    mesh = extract(volume, voxel)
     del volume
     if not len(mesh.triangles):
         raise SystemExit("No surface was reconstructed")
