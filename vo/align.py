@@ -23,51 +23,40 @@ import cv2
 import gtsam
 import numpy as np
 import open3d as o3d
-from gtsam.symbol_shorthand import X
 from scipy.spatial import cKDTree
 
-import evaluate
 import loop
-import objects
-import vo
+import recording
 
 ROUNDS = 3
 THREADS = 12
 
 # Photo pairs
-SCALE = 2  # photos are matched at half size
-REVISIT_SECONDS = 10.0  # pairs further apart than this are revisits
-NEIGHBOR_SECONDS = 1.5, 6.0
-REVISIT_PAIRS, NEIGHBOR_PAIRS = 2400, 900
+PHOTO_SHRINK = 2  # photos are matched at half size
+MIN_REVISIT_GAP_S = 10.0  # pairs further apart than this are revisits
+NEIGHBOR_GAP_S = 1.5, 6.0
+MAX_REVISIT_PAIRS, MAX_NEIGHBOR_PAIRS = 2400, 900
 CHECK_SHARE = 0.15  # of the pairs, left out of the solve
-MAX_DISTANCE = 1.2  # meters between the two cameras
-MAX_VIEW_ANGLE = 35  # degrees between viewing directions
-PHOTO_MAX_DEPTH = 4.0  # meters
+MAX_CAMERA_DISTANCE_M = 1.2
+MAX_VIEW_ANGLE_DEG = 35
+PHOTO_MAX_DEPTH_M = 4.0
 MIN_PIXELS = 600
 PIXELS_PER_READING = 150  # neighboring pixels share their errors
-PHOTO_FLOOR = np.array([0.0015] * 3 + [0.004] * 3)  # radians, meters
+PHOTO_SIGMA_FLOOR = np.array([0.0015] * 3 + [0.004] * 3)  # radians, meters
 PHOTO_REPEATS = 4  # pairs of nearby photos that share their errors
 
 # Submaps
 SUBMAP_KEYFRAMES = 30  # 3 s
-SUBMAP_MAX_DEPTH = 3.5  # meters
-SUBMAP_VOXEL = 0.02  # meters
+SUBMAP_MAX_DEPTH_M = 3.5
+SUBMAP_VOXEL_M = 0.02
 MIN_VOXEL_POINTS = 4
 MIN_OVERLAP = 0.15
 MIN_FACING = 0.04  # share of the surface that must face a direction to measure it
 POINTS_PER_READING = 200
-SURFACE_FLOOR = 0.005  # meters
-DEPTH_BIAS = 0.0011  # meters too far per square meter of distance
+SURFACE_SIGMA_FLOOR_M = 0.005
 
-MAX_SHIFT, MAX_TURN = 0.25, 3.0  # meters, degrees; a larger correction is a false match
-STEP_SHARE = 0.4  # of loop.py's drift per keyframe step
-
-
-def small_pose(turn, shift):
-    pose = np.eye(4)
-    pose[:3, :3] = cv2.Rodrigues(turn)[0]
-    pose[:3, 3] = shift
-    return pose
+MAX_SHIFT_M, MAX_TURN_DEG = 0.25, 3.0  # a larger correction is a false match
+STEP_SIGMA_SHARE = 0.4  # of loop.py's drift per keyframe step
 
 
 def cross_matrices(vectors):
@@ -76,79 +65,59 @@ def cross_matrices(vectors):
     return np.stack([zero, -z, y, z, zero, -x, -y, x, zero], 1).reshape(-1, 3, 3)
 
 
-def plausible(before, after):
+def is_plausible_correction(before, after):
     change = np.linalg.inv(before) @ after
-    return (np.linalg.norm(change[:3, 3]) < MAX_SHIFT
-            and np.degrees(vo.rotation_angle(change[:3, :3])) < MAX_TURN)
+    return (np.linalg.norm(change[:3, 3]) < MAX_SHIFT_M
+            and np.degrees(recording.rotation_angle(change[:3, :3])) < MAX_TURN_DEG)
 
 
-class Recording:
-    """Undistorted photos and depth of the keyframes, without moving objects."""
+class AlignRecording(recording.Recording):
+    """The keyframes as align.py compares them: small gray photos, and sparse points."""
 
     def __init__(self, folder, times, filter_moving):
-        self.folder, self.times = folder, times
-        self.camera = vo.Camera(folder / "camera.json")
-        self.maps = self.camera.undistortion_maps()
-        self.files = {round(t, 6): (rgb, depth) for t, rgb, depth in vo.read_sequence(folder)}
-        self.moving = objects.MovingMask(folder) if filter_moving else None
-        width, height = self.camera.size
-        x, y = np.meshgrid(np.arange(width), np.arange(height))
-        K = self.camera.K
-        self.rays = np.dstack([(x - K[0, 2]) / K[0, 0], (y - K[1, 2]) / K[1, 1],
-                               np.ones_like(x)]).astype(np.float32)
-        self.photo = functools.lru_cache(None)(self.load_photo)
+        super().__init__(folder, times, filter_moving, recording.DEPTH_BIAS)
+        self.rays = self.rays.astype(np.float32)
+        self.gray_and_depth = functools.lru_cache(None)(self.load_gray_and_depth)
 
-    def depth(self, k):
-        depth = cv2.imread(str(self.folder / self.files[round(self.times[k], 6)][1]),
-                           cv2.IMREAD_UNCHANGED)
-        if self.moving:
-            depth[self.moving.at(self.times[k], depth.shape)] = 0
-        depth = cv2.remap(depth, *self.maps, cv2.INTER_NEAREST).astype(np.float32)
-        depth *= self.camera.depth_scale
-        return depth - DEPTH_BIAS * depth ** 2
-
-    def load_photo(self, k):
+    def load_gray_and_depth(self, k):
         """Small gray photo with evened-out local contrast, and its depth."""
-        gray = cv2.imread(str(self.folder / self.files[round(self.times[k], 6)][0]),
-                          cv2.IMREAD_GRAYSCALE)
-        gray = cv2.remap(gray, *self.maps, cv2.INTER_LINEAR)
-        gray = cv2.resize(gray, None, fx=1 / SCALE, fy=1 / SCALE,
+        gray = self.photo(k, cv2.IMREAD_GRAYSCALE)
+        gray = cv2.resize(gray, None, fx=1 / PHOTO_SHRINK, fy=1 / PHOTO_SHRINK,
                           interpolation=cv2.INTER_AREA).astype(np.float32)
         mean = cv2.GaussianBlur(gray, (0, 0), 12)
         spread = np.sqrt(cv2.GaussianBlur((gray - mean) ** 2, (0, 0), 12)) + 4
-        depth = self.depth(k)[::SCALE, ::SCALE].copy()
-        depth[depth > PHOTO_MAX_DEPTH] = 0
+        depth = self.still_depth(k)[::PHOTO_SHRINK, ::PHOTO_SHRINK].copy()
+        depth[depth > PHOTO_MAX_DEPTH_M] = 0
         return np.clip((gray - mean) / spread * 45 + 128, 0, 255).astype(np.uint8), depth
 
     def points(self, k):
         """Every fifth measured point, away from object edges."""
-        depth = self.depth(k)
-        kernel = np.ones((5, 5), np.uint8)
-        jump = cv2.dilate(depth, kernel) - cv2.erode(depth, kernel)
-        depth[(jump > 0.05 * depth) | (depth > SUBMAP_MAX_DEPTH) | (depth < 0.3)] = 0
+        depth = self.still_depth(k)
+        edges = recording.object_edges(depth, side_px=5)
+        depth[edges | (depth > SUBMAP_MAX_DEPTH_M) | (depth < 0.3)] = 0
         depth, rays = depth[2::5, 2::5], self.rays[2::5, 2::5]
         return rays[depth > 0] * depth[depth > 0][:, None]
 
 
-def photo_pairs(times, poses):
+def pick_photo_pairs(times, poses):
     """Pairs of keyframes with a similar view: some for the solve, some to check it."""
     rng = np.random.default_rng(0)
     pairs = []
-    for low, high, step, count in ((REVISIT_SECONDS, np.inf, 2, REVISIT_PAIRS),
-                                   (*NEIGHBOR_SECONDS, 3, NEIGHBOR_PAIRS)):
+    for low, high, step, count in ((MIN_REVISIT_GAP_S, np.inf, 2, MAX_REVISIT_PAIRS),
+                                   (*NEIGHBOR_GAP_S, 3, MAX_NEIGHBOR_PAIRS)):
         index = np.arange(0, len(times), step)
         position, view = poses[index, :3, 3], poses[index, :3, 2]
         found = []
         for n, k in enumerate(index):
             gap = times[index] - times[k]
             near = (gap > low) & (gap < high)
-            near &= np.linalg.norm(position - position[n], axis=1) < MAX_DISTANCE
-            near &= view @ view[n] > np.cos(np.radians(MAX_VIEW_ANGLE))
+            near &= np.linalg.norm(position - position[n], axis=1) < MAX_CAMERA_DISTANCE_M
+            near &= view @ view[n] > np.cos(np.radians(MAX_VIEW_ANGLE_DEG))
             found += [(int(k), int(other)) for other in index[near]]
         pairs += [found[n] for n in rng.permutation(len(found))[:count]]
     check = rng.random(len(pairs)) < CHECK_SHARE
-    return ([p for p, out in zip(pairs, check) if not out],
-            [p for p, out in zip(pairs, check) if out])
+    return ([pair for pair, held_out in zip(pairs, check) if not held_out],
+            [pair for pair, held_out in zip(pairs, check) if held_out])
 
 
 def local_agreement(first, second):
@@ -163,17 +132,18 @@ def local_agreement(first, second):
     return both / np.sqrt(spreads[0] * spreads[1])
 
 
-def compare_photos(recording, poses, i, j):
+def compare_photos(frames, poses, i, j):
     """Points of photo j, the pixels of photo i that show them, and how far (m) each is
     from where the path puts it. None if too little of the picture matches."""
-    (gray_i, depth_i), (gray_j, depth_j) = recording.photo(i), recording.photo(j)
-    K = recording.camera.K
+    (gray_i, depth_i), (gray_j, depth_j) = map(frames.gray_and_depth, (i, j))
+    K = frames.camera.K
     height, width = gray_j.shape
-    points = recording.rays[::SCALE, ::SCALE] * depth_j[..., None]
+    points = frames.rays[::PHOTO_SHRINK, ::PHOTO_SHRINK] * depth_j[..., None]
     j_to_i = (np.linalg.inv(poses[i]) @ poses[j]).astype(np.float32)
     moved = points @ j_to_i[:3, :3].T + j_to_i[:3, 3]
     z = moved[..., 2]
-    u, v = ((moved[..., n] / np.maximum(z, 0.1) * K[n, n] + K[n, 2]) / SCALE for n in (0, 1))
+    u, v = ((moved[..., n] / np.maximum(z, 0.1) * K[n, n] + K[n, 2]) / PHOTO_SHRINK
+            for n in (0, 1))
     u, v = u.astype(np.float32), v.astype(np.float32)
     seen = (depth_j > 0.3) & (z > 0.2) & (u > 2) & (v > 2) & (u < width - 3) & (v < height - 3)
     behind = cv2.remap(depth_i, u, v, cv2.INTER_NEAREST)
@@ -193,22 +163,22 @@ def compare_photos(recording, poses, i, j):
     if good.sum() < MIN_PIXELS:
         return None
     pixels = np.dstack([cv2.remap(u, x, y, cv2.INTER_LINEAR),
-                        cv2.remap(v, x, y, cv2.INTER_LINEAR)])[good] * SCALE
-    shift = np.linalg.norm(there[good], axis=1) * SCALE * depth_j[good] / K[0, 0]
+                        cv2.remap(v, x, y, cv2.INTER_LINEAR)])[good] * PHOTO_SHRINK
+    shift = np.linalg.norm(there[good], axis=1) * PHOTO_SHRINK * depth_j[good] / K[0, 0]
     return points[good].astype(float), pixels.astype(float), shift
 
 
-def match_photos(recording, poses, pair):
+def match_photos(frames, poses, pair):
     """Pose of photo j in photo i's frame, and how precisely each direction is known."""
     i, j = pair
-    compared = compare_photos(recording, poses, i, j)
+    compared = compare_photos(frames, poses, i, j)
     if compared is None:
         return None
     points, pixels, _ = compared
     readings = len(points) / PIXELS_PER_READING
     chosen = np.random.default_rng(0).permutation(len(points))[:3000]
     points, pixels = points[chosen], pixels[chosen]
-    K = recording.camera.K
+    K = frames.camera.K
     start = np.linalg.inv(poses[i]) @ poses[j]
     pose = start.copy()
     crosses = cross_matrices(points)
@@ -225,11 +195,11 @@ def match_photos(recording, poses, pair):
         normal = np.einsum("nai,n,naj->ij", slope, weight, slope)
         step = np.linalg.solve(normal + np.eye(6) * 1e-7 * np.trace(normal),
                                -np.einsum("nai,n,na->i", slope, weight, error))
-        pose = pose @ small_pose(step[:3], step[3:])
-    if not plausible(start, pose) or np.median(size) > 2:
+        pose = pose @ recording.create_pose(step[:3], step[3:])
+    if not is_plausible_correction(start, pose) or np.median(size) > 2:
         return None
     known = normal / len(points) * readings / max(1.0, np.median(size)) ** 2
-    spread = np.linalg.inv(known + np.eye(6) * 1e-3) + np.diag(PHOTO_FLOOR ** 2)
+    spread = np.linalg.inv(known + np.eye(6) * 1e-3) + np.diag(PHOTO_SIGMA_FLOOR ** 2)
     return i, j, pose, np.linalg.inv(spread) / PHOTO_REPEATS
 
 
@@ -249,7 +219,7 @@ class Submaps:
                                  for k, pose in zip(group, to_middle)])
         if len(merged) < 2000:
             return None
-        cells = np.floor(merged / SUBMAP_VOXEL).astype(np.int64) + 2 ** 20
+        cells = np.floor(merged / SUBMAP_VOXEL_M).astype(np.int64) + 2 ** 20
         _, which, count = np.unique(cells @ [2 ** 42, 2 ** 21, 1], return_inverse=True,
                                     return_counts=True)
         merged = np.column_stack([np.bincount(which, axis) for axis in merged.T]) / count[:, None]
@@ -257,13 +227,13 @@ class Submaps:
         if len(merged) < 500:
             return None
         cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(merged))
-        cloud.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(3.5 * SUBMAP_VOXEL, 30))
+        cloud.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(3.5 * SUBMAP_VOXEL_M, 30))
         normals = np.asarray(cloud.normals).copy()
         toward_camera = to_middle[:, :3, 3].mean(0) - merged
         normals[(toward_camera * normals).sum(1) < 0] *= -1
         return merged, normals
 
-    def pairs(self):
+    def find_overlapping_pairs(self):
         """Submaps that share enough surface, facing the same way."""
         cells = []
         for middle, surface in zip(self.middle, self.surfaces):
@@ -317,11 +287,13 @@ class Submaps:
             step = -(direction[:, measured] / share[measured]) @ (
                 direction[:, measured].T @ (slope.T @ (weight * error)))
             turn = cv2.Rodrigues(step[:3] / reach)[0]
-            pose = pose @ small_pose(step[:3] / reach, center + step[3:] - turn @ center)
-        if not plausible(start, pose) or found.mean() < 0.12 or measured.sum() < 3:
+            shift = center + step[3:] - turn @ center
+            pose = pose @ recording.create_pose(step[:3] / reach, shift)
+        if not is_plausible_correction(start, pose) or found.mean() < 0.12 or measured.sum() < 3:
             return None
         noise = max(0.006, 1.48 * np.median(abs(error)))
-        variance = noise ** 2 / (found.sum() / POINTS_PER_READING * share) + SURFACE_FLOOR ** 2
+        readings = found.sum() / POINTS_PER_READING * share
+        variance = noise ** 2 / readings + SURFACE_SIGMA_FLOOR_M ** 2
         known = direction @ np.diag(np.where(measured, 1 / variance, 0)) @ direction.T
         to_center = np.eye(6)
         to_center[:3, :3] *= reach
@@ -329,50 +301,39 @@ class Submaps:
         return i, j, pose, to_center.T @ known @ to_center + np.eye(6) * 1e-2
 
 
-def solve(motion, start, matches, up):
+def solve_path(motion, start, matches, up):
     """The path closest to all matches, the motion between keyframes, and gravity."""
     noise = gtsam.noiseModel
-    graph, values = gtsam.NonlinearFactorGraph(), gtsam.Values()
-    motion = [gtsam.Pose3(pose) for pose in motion]
-    for k, pose in enumerate(start):
-        values.insert(X(k), gtsam.Pose3(pose))
-    graph.add(gtsam.PriorFactorPose3(X(0), motion[0], noise.Isotropic.Sigma(6, 1e-6)))
-    step = noise.Diagonal.Sigmas(loop.STEP_SIGMAS * STEP_SHARE)
-    for k in range(len(motion) - 1):
-        graph.add(gtsam.BetweenFactorPose3(
-            X(k), X(k + 1), motion[k].between(motion[k + 1]), step))
-    tilt = noise.Isotropic.Sigma(2, loop.TILT_SIGMA)
-    for k, pose in enumerate(motion):
-        local_up = pose.rotation().matrix().T @ up
-        graph.add(gtsam.AttitudeFactorPose3(X(k), gtsam.Unit3(up), tilt, gtsam.Unit3(local_up)))
-    for i, j, pose, known in matches:
-        robust = noise.Robust.Create(noise.mEstimator.Cauchy.Create(2.0),
-                                     noise.Gaussian.Information((known + known.T) / 2))
-        graph.add(gtsam.BetweenFactorPose3(X(i), X(j), gtsam.Pose3(pose), robust))
-    result = gtsam.LevenbergMarquardtOptimizer(graph, values).optimize()
-    return np.array([result.atPose3(X(k)).matrix() for k in range(len(motion))])
+    constraints = [
+        (i, j, pose, noise.Robust.Create(noise.mEstimator.Cauchy.Create(2.0),
+                                         noise.Gaussian.Information((known + known.T) / 2)))
+        for i, j, pose, known in matches]
+    return loop.solve_pose_graph(motion, start, constraints, up,
+                                 loop.STEP_SIGMAS * STEP_SIGMA_SHARE)
 
 
-def picture_shift(recording, poses, pairs, pool):
+def measure_picture_shifts(frames, poses, pairs, pool):
     """Median shift in meters of each pair's picture, NaN where too little of it matches."""
     def shift(pair):
-        compared = compare_photos(recording, poses, *pair)
+        compared = compare_photos(frames, poses, *pair)
         return np.nan if compared is None else np.median(compared[2])
 
     return np.array(list(pool.map(shift, pairs)))
 
 
-def refine(recording, start, up, pairs, pool):
+def refine(frames, start, up, pairs, pool):
     """Yields the path after each round."""
-    points = list(pool.map(recording.points, range(len(start))))
+    points = list(pool.map(frames.points, range(len(start))))
     poses = start
     for _ in range(ROUNDS):
-        photos = [m for m in pool.map(lambda p: match_photos(recording, poses, p), pairs) if m]
+        photos = pool.map(lambda pair: match_photos(frames, poses, pair), pairs)
+        photos = [match for match in photos if match]
         submaps = Submaps(points, poses, pool)
-        surfaces = [m for m in pool.map(submaps.match, submaps.pairs()) if m]
+        surfaces = pool.map(submaps.match, submaps.find_overlapping_pairs())
+        surfaces = [match for match in surfaces if match]
         if not photos and not surfaces:
             raise SystemExit("No place was seen twice; trajectory_aligned.txt not written")
-        refined = solve(start, poses, photos + surfaces, up)
+        refined = solve_path(start, poses, photos + surfaces, up)
         moved = np.linalg.norm(refined[:, :3, 3] - poses[:, :3, 3], axis=1).max()
         print(f"{len(photos)} photo pairs and {len(surfaces)} submap pairs matched, "
               f"path moved by up to {moved * 100:.1f} cm", flush=True)
@@ -391,15 +352,16 @@ def main():
     closed = folder / "trajectory_loop.txt"
     path = closed if closed.exists() else folder / "trajectory.txt"
     print(f"starting from {path.name}")
-    times, start = evaluate.pose_matrices(path)
-    up = vo.up_direction(folder, times[0])
-    recording = Recording(folder, times, args.filter_moving)
+    times, start = recording.read_trajectory(path)
+    up = recording.up_direction(folder, times[0])
+    frames = AlignRecording(folder, times, args.filter_moving)
     cv2.setNumThreads(1)  # the pairs already run in parallel
-    pairs, check = photo_pairs(times, start)
+    pairs, check = pick_photo_pairs(times, start)
     with ThreadPoolExecutor(THREADS) as pool:
-        for poses in refine(recording, start, up, pairs, pool):
+        for poses in refine(frames, start, up, pairs, pool):
             pass
-        before, after = (picture_shift(recording, p, check, pool) for p in (start, poses))
+        before, after = (measure_picture_shifts(frames, path, check, pool)
+                         for path in (start, poses))
     both = np.isfinite(before) & np.isfinite(after)
     if both.any():
         before, after = before[both] * 1000, after[both] * 1000
@@ -409,7 +371,7 @@ def main():
               f"{np.percentile(after, 90):.1f} mm")
         if np.median(after) > np.median(before):
             raise SystemExit("That is no better; trajectory_aligned.txt not written")
-    evaluate.write_trajectory(folder / "trajectory_aligned.txt", times, poses)
+    recording.write_trajectory(folder / "trajectory_aligned.txt", times, poses)
 
 
 if __name__ == "__main__":

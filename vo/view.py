@@ -20,9 +20,8 @@ import open3d.visualization.gui as gui
 import open3d.visualization.rendering as rendering
 from scipy.ndimage import gaussian_filter1d
 
-import evaluate
 import mirrors
-import vo
+import recording
 
 HELP = """W A S D: walk
 Up / Down: move up, down
@@ -38,13 +37,13 @@ C: clear measurements
 M: ruler / mirror mode
 G: mesh / splat
 V: photo colors / precision"""
-DISK_SIZE = 0.012  # meters; a little more than the spacing of the points, to close the gaps
-PRECISE, IMPRECISE = 0.002, 0.012  # meters of random error; the ends of the precision colors
+DISK_SIDE_M = 0.012  # a little more than the spacing of the points, to close the gaps
+PRECISE_M, IMPRECISE_M = 0.002, 0.012  # random errors at the ends of the precision colors
 BACKGROUND = [0.15, 0.15, 0.15, 1]
-SPEED = 1.5  # meters per second
-TURN_SPEED = np.radians(60)  # per second
-FLIGHT_STEP = 0.05  # seconds between the points of the filmed path
-FLIGHT_SMOOTHING = 0.7  # seconds, to take out the shaking of the hand
+WALK_SPEED_M_PER_S = 1.5
+TURN_SPEED_RAD_PER_S = np.radians(60)
+FLIGHT_STEP_S = 0.05  # between the points of the filmed path
+FLIGHT_SMOOTHING_S = 0.7  # to take out the shaking of the hand
 RULER_COLOR = [1, 0.85, 0, 1]
 MIRROR_COLOR = [0, 0.9, 1, 1]
 HANDLED = gui.Widget.EventCallbackResult.CONSUMED
@@ -102,7 +101,7 @@ def load_disks(path):
     # Two directions along the surface, starting from the axis furthest from the normal.
     axis = np.eye(3, dtype=np.float32)[abs(normals).argmin(1)]
     right = np.cross(normals, axis)
-    right *= DISK_SIZE / 2 / np.linalg.norm(right, axis=1, keepdims=True)
+    right *= DISK_SIDE_M / 2 / np.linalg.norm(right, axis=1, keepdims=True)
     up = np.cross(normals, right)
     corners = np.stack([points - right - up, points + right - up,
                         points + right + up, points - right + up], 1).reshape(-1, 3)
@@ -114,7 +113,8 @@ def load_disks(path):
         np.repeat(cloud.point.colors.numpy() / 255.0, 4, axis=0))
     if "uncertainty" not in cloud.point:
         return mesh, None
-    level = np.log(cloud.point.uncertainty.numpy()[:, 0] / PRECISE) / np.log(IMPRECISE / PRECISE)
+    level = np.log(cloud.point.uncertainty.numpy()[:, 0] / PRECISE_M)
+    level /= np.log(IMPRECISE_M / PRECISE_M)
     level = (np.clip(level, 0, 1) * 255).astype(np.uint8)
     # From blue, precise, over green to red.
     ramp = cv2.applyColorMap(np.arange(256, dtype=np.uint8)[:, None], cv2.COLORMAP_TURBO)
@@ -122,14 +122,14 @@ def load_disks(path):
     return mesh, o3d.utility.Vector3dVector(np.repeat(ramp[level] / 255.0, 4, axis=0))
 
 
-def filmed_path(times, poses, skip):
-    """Camera positions and viewing directions every FLIGHT_STEP seconds, smoothed, without
+def smooth_filmed_path(times, poses, skip):
+    """Camera positions and viewing directions every FLIGHT_STEP_S seconds, smoothed, without
     the first skip seconds."""
-    even_times = np.arange(times[0] + skip, times[-1], FLIGHT_STEP)
+    even_times = np.arange(times[0] + skip, times[-1], FLIGHT_STEP_S)
 
     def smooth(values):
         even = np.column_stack([np.interp(even_times, times, v) for v in values.T])
-        return gaussian_filter1d(even, FLIGHT_SMOOTHING / FLIGHT_STEP, axis=0, mode="nearest")
+        return gaussian_filter1d(even, FLIGHT_SMOOTHING_S / FLIGHT_STEP_S, axis=0, mode="nearest")
 
     forward = smooth(poses[:, :3, 2])
     return smooth(poses[:, :3, 3]), forward / np.linalg.norm(forward, axis=1, keepdims=True)
@@ -154,23 +154,24 @@ class Viewer:
         self.path_points, self.path_forward = np.zeros((1, 3)), np.array([[0, 0, 1.0]])
         self.flight = None  # seconds along the filmed path while flying it
         if self.folder:
-            self.times, self.poses = evaluate.pose_matrices(evaluate.best_trajectory(self.folder))
-            self.camera = vo.Camera(self.folder / "camera.json")
+            self.times, self.poses = recording.read_trajectory(
+                recording.best_trajectory(self.folder))
+            self.camera = recording.Camera(self.folder / "camera.json")
             self.mirrors = mirrors.load(self.folder)
             if (self.folder / "accel.csv").exists():
-                self.up = vo.up_direction(self.folder, self.times[0])
+                self.up = recording.up_direction(self.folder, self.times[0])
             # Since the splat knows nothing about the seconds splat.py left out, skip them.
             views = self.folder / ("crop_views.npz" if path.name == "crop.ply"
                                    else "splat_views.npz")
             skip = 0
             if views.exists():
-                import detail  # needs PyTorch
-                views = detail.SplatViews(views)
+                views = recording.SplatViews(views)
                 skip = views.skip
                 if path.name != "cloud_clean.ply":  # the splat and mesh follow the splat's path
                     self.poses = views.correct(self.times, self.poses)
-            if self.times[-1] - self.times[0] > skip + FLIGHT_STEP:
-                self.path_points, self.path_forward = filmed_path(self.times, self.poses, skip)
+            if self.times[-1] - self.times[0] > skip + FLIGHT_STEP_S:
+                self.path_points, self.path_forward = smooth_filmed_path(
+                    self.times, self.poses, skip)
 
         self.points = []
         self.corners = []  # of the mirror being marked
@@ -269,11 +270,11 @@ class Viewer:
             return
         view = np.linalg.inv(np.asarray(self.widget.scene.camera.get_view_matrix()))
         distances = np.linalg.norm(self.path_points - view[:3, 3], axis=1)
-        self.flight = distances.argmin() * FLIGHT_STEP
+        self.flight = distances.argmin() * FLIGHT_STEP_S
 
     def fly(self, elapsed):
         self.flight += elapsed
-        place = self.flight / FLIGHT_STEP
+        place = self.flight / FLIGHT_STEP_S
         i = int(place)
         if i + 1 >= len(self.path_points):
             self.flight = None
@@ -283,9 +284,9 @@ class Viewer:
                   (1 - part) * self.path_forward[i] + part * self.path_forward[i + 1])
 
     def walk(self, steps, turn, elapsed):
-        speed = SPEED * (3 if KEY.LEFT_SHIFT in self.pressed else 1)
+        speed = WALK_SPEED_M_PER_S * (3 if KEY.LEFT_SHIFT in self.pressed else 1)
         step = np.sum(steps, axis=0) if steps else np.zeros(3)
-        self.move(step * speed * elapsed, turn * TURN_SPEED * elapsed)
+        self.move(step * speed * elapsed, turn * TURN_SPEED_RAD_PER_S * elapsed)
 
     def move(self, step, turn=0.0):
         """Move by (forward, right, up) meters, keeping forward and right level,
@@ -341,12 +342,13 @@ class Viewer:
         if len(self.corners) < 4:
             return
         corners, self.corners = self.corners, []
-        bend = mirrors.plane(corners)[2]
-        if bend > mirrors.MAX_BEND:
+        bend = mirrors.fit_plane(corners)[2]
+        if bend > mirrors.MAX_BEND_M:
             self.message = (f"Corners are {bend * 100:.0f} cm off flat.\nClick the frame or wall "
                             "beside\nthe glass, and try again.")
             return
-        mirror = mirrors.anchor(corners, self.times, self.poses, self.camera.K, self.camera.size)
+        mirror = mirrors.anchor_to_keyframe(
+            corners, self.times, self.poses, self.camera.K, self.camera.size)
         if mirror is None:
             self.message = "The camera never faced this mirror."
             return
@@ -448,7 +450,7 @@ class Viewer:
 
         self.draw_points("corner", self.corners, MIRROR_COLOR)
         if self.mirrors:
-            world = mirrors.in_world(self.mirrors, self.times, self.poses)
+            world = mirrors.place_in_world(self.mirrors, self.times, self.poses)
             for i, (corners, _) in enumerate(world):
                 self.draw_line(f"mirror{i}", corners, [[0, 1], [1, 2], [2, 3], [3, 0]],
                                MIRROR_COLOR)

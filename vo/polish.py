@@ -19,19 +19,19 @@ import torch
 import torch.nn.functional as F
 from gsplat.optimizers import SelectiveAdam
 
-import detail
 import splat
+import surface
 
-SPACING = 0.0007  # meters between Gaussians
-LONGEST = 0.001  # meters
-STRETCH = 2.5  # longest axis over the middle one
-CLOSE_UPS = 150
+SPACING_M = 0.0007  # between Gaussians
+MAX_LENGTH_M = 0.001  # of a Gaussian
+MAX_STRETCH = 2.5  # longest axis over the middle one
+CLOSE_UP_COUNT = 150
 CLOSE_UP_WEIGHT = 0.4  # more copies the mesh's flaws, less leaves streaks
-TIE = 0.15  # how strongly Gaussians keep the color and place they started with
+TIE_WEIGHT = 0.15  # how strongly Gaussians keep the color and place they started with
 DEVICE = splat.DEVICE
 
 
-class Mesh(detail.Surface):
+class Mesh(surface.Surface):
     """crop.ply, pictured from any camera."""
 
     def __init__(self, path):
@@ -50,25 +50,25 @@ class Mesh(detail.Surface):
         image[hit] = (self.colors[corners] * np.stack([1 - u - v, u, v], 1)[..., None]).sum(1)
         return image, hit
 
-    def gaussians(self):
-        """One small flat Gaussian on every SPACING of the surface."""
+    def create_gaussians(self):
+        """One small flat Gaussian on every SPACING_M of the surface."""
         cloud = o3d.geometry.PointCloud(self.mesh.vertices)
         cloud.colors, cloud.normals = self.mesh.vertex_colors, self.mesh.vertex_normals
-        cloud = cloud.voxel_down_sample(SPACING)
+        cloud = cloud.voxel_down_sample(SPACING_M)
         points, colors, normals = (torch.from_numpy(np.asarray(v)).float().to(DEVICE)
                                    for v in (cloud.points, cloud.colors, cloud.normals))
-        out = splat.Splat(points, colors, SPACING)
+        out = splat.Splat(points, colors, SPACING_M)
         x, y, z = F.normalize(normals, dim=1).unbind(1)
         turn = torch.stack([1 + z, -y, x, torch.zeros_like(z)], 1)  # from the z axis
         turn[z < -0.999] = torch.tensor([0.0, 1, 0, 0], device=DEVICE)
-        flat = torch.tensor([0.75, 0.75, 0.25], device=DEVICE) * SPACING
+        flat = torch.tensor([0.75, 0.75, 0.25], device=DEVICE) * SPACING_M
         out.params["quats"].data = F.normalize(turn, dim=1)
         out.params["scales"].data = torch.log(flat).repeat(len(points), 1)
         out.params["opacities"].data[:] = 2.2  # nearly solid
         return out
 
 
-def close_ups(mesh, poses, K, size, middle, reach):
+def picture_close_ups(mesh, poses, K, size, middle, reach):
     """Pictures of the mesh from closer than the photos, and a little to the side."""
     random = np.random.default_rng(1)
     points = np.asarray(mesh.mesh.vertices)
@@ -78,7 +78,7 @@ def close_ups(mesh, poses, K, size, middle, reach):
     targets = np.asarray(cloud.select_by_index(ground, invert=True).points)
     targets = targets[(abs(targets - middle) < 0.8 * reach).all(1)]
     out = []
-    for _ in range(CLOSE_UPS):
+    for _ in range(CLOSE_UP_COUNT):
         pose = poses[random.integers(len(poses))]
         target = targets[random.integers(len(targets))]
         away = pose[:3, 3] - target
@@ -107,13 +107,13 @@ def refine(model, views, mesh, data, steps):
     depths = [torch.from_numpy(mesh.depth(pose, K, *views.size).astype(np.float32))
               for pose in data["poses"]]
     crop = views.crop.cpu().numpy()
-    extra = close_ups(mesh, data["poses"], K, views.size, crop[:3], crop[3] / 2)
+    extra = picture_close_ups(mesh, data["poses"], K, views.size, crop[:3], crop[3] / 2)
 
-    p = model.params
-    first_color, first_place = p["sh0"].detach().clone(), p["means"].detach().clone()
+    params = model.params
+    first_color, first_place = params["sh0"].detach().clone(), params["means"].detach().clone()
     rates = {"means": 5e-5 * views.distance, "scales": 3e-3, "quats": 1e-3, "opacities": 2e-2,
              "sh0": 2.5e-3, "shN": 2.5e-3 / 20}
-    optimizers = [SelectiveAdam([{"params": [p[k]], "lr": rate}], eps=1e-15,
+    optimizers = [SelectiveAdam([{"params": [params[k]], "lr": rate}], eps=1e-15,
                                 betas=(0.9, 0.999)) for k, rate in rates.items()]
     change = torch.zeros(len(poses), 6, device=DEVICE, requires_grad=True)
     exposure = torch.from_numpy(data["exposure"]).float().to(DEVICE).requires_grad_()
@@ -122,8 +122,8 @@ def refine(model, views, mesh, data, steps):
     per_image = torch.optim.SparseAdam([{"params": [change], "lr": 2e-4},
                                         {"params": [exposure], "lr": 2e-3},
                                         {"params": [shutter], "lr": 2e-2}])
-    fades = [torch.optim.lr_scheduler.ExponentialLR(o, 0.05 ** (1 / steps))
-             for o in [*optimizers, per_image]]
+    fades = [torch.optim.lr_scheduler.ExponentialLR(optimizer, 0.05 ** (1 / steps))
+             for optimizer in [*optimizers, per_image]]
 
     def render(pose):
         """A random background, so that gaps cannot pass for dark paint."""
@@ -144,8 +144,8 @@ def refine(model, views, mesh, data, steps):
             real, _, use = views.get(int(views.train[i]))
             depth = depths[i].to(DEVICE)
             hit = (depth > 0).float()
-            image, gap, info = render(splat.nudge(poses[i:i + 1], moved))
-            image = splat.smear(image, depth, views.K, views.speed[views.train[i]],
+            image, gap, info = render(splat.move_poses(poses[i:i + 1], moved))
+            image = splat.smear(image, depth, views.K, views.speeds[views.train[i]],
                                 torch.exp(opened[0]))
             mask = hit[..., None] * use
             image, real = splat.corrected(image, light[0]) * mask, real * mask
@@ -162,13 +162,13 @@ def refine(model, views, mesh, data, steps):
         # Nothing may stick out past the outline.
         outside = F.max_pool2d(hit[None, None], 15, 1, 7)[0, 0] == 0
         loss = loss + 0.05 * ((1 - gap) * outside).mean()
-        size = torch.exp(p["scales"]).sort(1).values * 1000  # millimeters
-        loss = loss + 0.02 * F.relu(size[:, 2] - LONGEST * 1000).mean()
-        loss = loss + 0.006 * F.relu(size[:, 2] / size[:, 1].detach() - STRETCH).mean()
+        size = torch.exp(params["scales"]).sort(1).values * 1000  # millimeters
+        loss = loss + 0.02 * F.relu(size[:, 2] - MAX_LENGTH_M * 1000).mean()
+        loss = loss + 0.006 * F.relu(size[:, 2] / size[:, 1].detach() - MAX_STRETCH).mean()
         # Hidden Gaussians would otherwise drift to any color.
-        tie = 0.28 * (p["sh0"] - first_color).abs().mean() + 0.3 * p["shN"].abs().mean()
-        tie = tie + 300 * (p["means"] - first_place).abs().mean()
-        loss = loss + TIE * (tie - 0.5 * torch.sigmoid(p["opacities"]).mean())
+        tie = 0.28 * (params["sh0"] - first_color).abs().mean() + 0.3 * params["shN"].abs().mean()
+        tie = tie + 300 * (params["means"] - first_place).abs().mean()
+        loss = loss + TIE_WEIGHT * (tie - 0.5 * torch.sigmoid(params["opacities"]).mean())
         loss.backward()
         in_view = (info["radii"][0] > 0).all(-1)
         for optimizer in optimizers:
@@ -180,7 +180,7 @@ def refine(model, views, mesh, data, steps):
         for fade in fades:
             fade.step()
         with torch.no_grad():  # always overlapping, so nothing shows through
-            p["scales"][:, :2].clamp_(min=math.log(0.75 * SPACING))
+            params["scales"][:, :2].clamp_(min=math.log(0.75 * SPACING_M))
         if (step + 1) % 500 == 0:
             print(f"step {step + 1} of {steps}", flush=True)
 
@@ -204,8 +204,8 @@ def main():
     if not np.array_equal(views.times[views.train], data["times"]):
         raise SystemExit("The trajectory changed; run splat.py and mesh.py --crop again")
     mesh = Mesh(folder / "crop.ply")
-    model = mesh.gaussians()
-    print(f"{len(model.params['means'])} Gaussians, {SPACING * 1000:.1f} mm apart")
+    model = mesh.create_gaussians()
+    print(f"{len(model.params['means'])} Gaussians, {SPACING_M * 1000:.1f} mm apart")
     refine(model, views, mesh, data, args.steps)
     model.save(folder / "crop_sharp.ply")
     print(f"wrote {folder / 'crop_sharp.ply'} in {time.time() - start:.0f} s")

@@ -22,26 +22,25 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-import evaluate
-import vo
+import recording
 
 ALWAYS_MOVING = {"person", "cat", "dog", "bird", "horse"}
 MIN_SCORE = 0.4
-BATCH = 8
-LINK_OVERLAP = 0.3  # mask overlap that links an outline to a track
-LINK_GAP = 5  # keyframes a track survives without being seen
-LINK_SCALE = 4  # link on masks shrunk by this much, for speed
+IMAGES_PER_BATCH = 8
+MIN_LINK_OVERLAP = 0.3  # mask overlap that links an outline to a track
+MAX_LINK_GAP_KEYFRAMES = 5  # a track survives without being seen
+LINK_SHRINK = 4  # link on masks shrunk by this much, for speed
 
-OFFSETS = (-30, -20, -10, -5, 5, 10, 20, 30)  # keyframes to compare with, up to 3 s away
-STEP = 2  # compare every 2nd pixel
-MAX_DEPTH = 4.0
-GAP = 0.06  # meters of empty space behind a point that count as motion, up close
+COMPARED_OFFSETS = (-30, -20, -10, -5, 5, 10, 20, 30)  # keyframes to compare with, up to 3 s away
+PIXEL_STEP = 2  # compare every 2nd pixel
+MAX_DEPTH_M = 4.0
+MIN_GAP_M = 0.06  # empty space behind a point that count as motion, up close
 GAP_PER_DEPTH2 = 0.015  # extra per square meter of depth, for depth noise
 MIN_VOTES = 2  # comparisons that must agree
-GROW = 12  # compared pixels a moving region may spread, stopping at depth edges
-ALIGN_POINTS = 1500
-MIN_BLOB = 300  # compared pixels; smaller specks are noise
-MOVING_FRACTION = 0.3  # of an outlined object's pixels
+MAX_SPREAD_PIXELS = 12  # compared pixels a moving region may spread, stopping at depth edges
+ALIGN_POINT_COUNT = 1500
+MIN_MOVING_REGION_PIXELS = 300  # compared pixels; smaller specks are noise
+MIN_MOVING_SHARE = 0.3  # of an outlined object's pixels
 MIN_MOVING_KEYFRAMES = 3
 
 
@@ -55,13 +54,13 @@ def detect(folder, files):
         raise SystemExit("Install the object model first: pip install -r requirements-objects.txt")
     model = rfdetr.RFDETRSegLarge()
     if torch.cuda.is_available():  # half precision takes about half the time
-        model = model.inference(compile=False, batch_size=BATCH, dtype=torch.float16)
+        model = model.inference(compile=False, batch_size=IMAGES_PER_BATCH, dtype=torch.float16)
 
     def load(start):
         return [cv2.cvtColor(cv2.imread(str(folder / rgb)), cv2.COLOR_BGR2RGB)
-                for rgb, _ in files[start:start + BATCH]]
+                for rgb, _ in files[start:start + IMAGES_PER_BATCH]]
 
-    starts = range(0, len(files), BATCH)
+    starts = range(0, len(files), IMAGES_PER_BATCH)
     with ThreadPoolExecutor(4) as pool:
         waiting = [pool.submit(load, start) for start in starts[:4]]
         for n in range(len(starts)):
@@ -81,7 +80,7 @@ class Linker:
     after shifting the old outline by how the camera turned in between."""
 
     def __init__(self, K, poses):
-        shrink = np.diag([1 / LINK_SCALE, 1 / LINK_SCALE, 1])
+        shrink = np.diag([1 / LINK_SHRINK, 1 / LINK_SHRINK, 1])
         self.K = shrink @ K
         self.poses = poses
         self.tracks = []
@@ -95,15 +94,15 @@ class Linker:
 
     def add(self, k, names, scores, masks):
         """Return a label image: track id + 1 per pixel."""
-        self.live = {i: v for i, v in self.live.items() if k - v[0] <= LINK_GAP}
+        self.live = {i: v for i, v in self.live.items() if k - v[0] <= MAX_LINK_GAP_KEYFRAMES}
         expected = {i: self.expected(k, *v) for i, v in self.live.items()}
-        small = [mask[::LINK_SCALE, ::LINK_SCALE] for mask in masks]
+        small = [mask[::LINK_SHRINK, ::LINK_SHRINK] for mask in masks]
         options = []
         for n, mask in enumerate(small):
             for i, last in expected.items():
                 if self.tracks[i]["class"] == names[n]:
                     overlap = np.count_nonzero(mask & last) / max(np.count_nonzero(mask | last), 1)
-                    if overlap > LINK_OVERLAP:
+                    if overlap > MIN_LINK_OVERLAP:
                         options.append((overlap, n, i))
         chosen = {}
         for _, n, i in sorted(options, reverse=True):
@@ -128,12 +127,12 @@ class View:
 
     def __init__(self, raw, maps):
         kernel = np.ones((9, 9), np.uint8)
-        self.raw = raw[::STEP, ::STEP]
-        self.raw_nearest = cv2.erode(raw, kernel)[::STEP, ::STEP]
+        self.raw = raw[::PIXEL_STEP, ::PIXEL_STEP]
+        self.raw_nearest = cv2.erode(raw, kernel)[::PIXEL_STEP, ::PIXEL_STEP]
         ideal = cv2.remap(raw, *maps, cv2.INTER_NEAREST)
-        self.ideal = ideal[::STEP, ::STEP]
+        self.ideal = ideal[::PIXEL_STEP, ::PIXEL_STEP]
         # The nearest depth around each pixel, or 0 if any is missing.
-        self.ideal_nearest = cv2.erode(ideal, kernel)[::STEP, ::STEP]
+        self.ideal_nearest = cv2.erode(ideal, kernel)[::PIXEL_STEP, ::PIXEL_STEP]
 
 
 class Motion:
@@ -143,10 +142,10 @@ class Motion:
         self.folder, self.files, self.poses = folder, files, poses
         self.scale = camera.depth_scale
         self.maps = camera.undistortion_maps()
-        self.K = camera.K / STEP
+        self.K = camera.K / PIXEL_STEP
         self.K[2, 2] = 1
         width, height = camera.size
-        x, y = np.meshgrid(np.arange(0, width, STEP), np.arange(0, height, STEP))
+        x, y = np.meshgrid(np.arange(0, width, PIXEL_STEP), np.arange(0, height, PIXEL_STEP))
         ideal = camera.undistort(np.column_stack([x.ravel(), y.ravel()]).astype(np.float64))
         self.rays = np.column_stack([(ideal[:, 0] - camera.K[0, 2]) / camera.K[0, 0],
                                      (ideal[:, 1] - camera.K[1, 2]) / camera.K[1, 1],
@@ -154,35 +153,35 @@ class Motion:
         self.shape = x.shape
 
     def view(self, k):
-        z = cv2.imread(str(self.folder / self.files[k][1]), cv2.IMREAD_UNCHANGED)
-        return View(z.astype(np.float32) * self.scale, self.maps)
+        depth = cv2.imread(str(self.folder / self.files[k][1]), cv2.IMREAD_UNCHANGED)
+        return View(depth.astype(np.float32) * self.scale, self.maps)
 
-    def project(self, points, T, margin=0):
+    def project(self, points, view_to_other, margin=0):
         """Points in the other camera, their pixels there, and which land in its image."""
-        local = points @ T[:3, :3].T + T[:3, 3]
+        local = points @ view_to_other[:3, :3].T + view_to_other[:3, 3]
         front = local[:, 2] > 0.3
-        z = np.where(front, local[:, 2], 1)
-        col = np.round(local[:, 0] / z * self.K[0, 0] + self.K[0, 2]).astype(int)
-        row = np.round(local[:, 1] / z * self.K[1, 1] + self.K[1, 2]).astype(int)
+        depth = np.where(front, local[:, 2], 1)
+        col = np.round(local[:, 0] / depth * self.K[0, 0] + self.K[0, 2]).astype(int)
+        row = np.round(local[:, 1] / depth * self.K[1, 1] + self.K[1, 2]).astype(int)
         seen = front & (col >= margin) & (row >= margin)
         seen &= (col < self.shape[1] - margin) & (row < self.shape[0] - margin)
         return local[seen], col[seen], row[seen], seen
 
-    def align(self, points, other, T):
-        """Refine T so the points lie on the other view's surfaces. Robust, so a
+    def align(self, points, other, view_to_other):
+        """Refine view_to_other so the points lie on the other view's surfaces. Robust, so a
         moving object doesn't pull it."""
-        points = points[::max(1, len(points) // ALIGN_POINTS)]
-        z = other.ideal
+        points = points[::max(1, len(points) // ALIGN_POINT_COUNT)]
+        depth = other.ideal
         side = 3
 
         def lift(col, row):
-            d = z[row, col]
-            return np.column_stack([(col - self.K[0, 2]) / self.K[0, 0] * d,
-                                    (row - self.K[1, 2]) / self.K[1, 1] * d, d])
+            point_depth = depth[row, col]
+            return np.column_stack([(col - self.K[0, 2]) / self.K[0, 0] * point_depth,
+                                    (row - self.K[1, 2]) / self.K[1, 1] * point_depth, point_depth])
 
         for reach in (0.3, 0.3, 0.3, 0.12, 0.12, 0.12, 0.12):
-            local, col, row, _ = self.project(points, T, side)
-            near = (z[row, col] > 0) & (np.abs(z[row, col] - local[:, 2]) < reach)
+            local, col, row, _ = self.project(points, view_to_other, side)
+            near = (depth[row, col] > 0) & (np.abs(depth[row, col] - local[:, 2]) < reach)
             local, col, row = local[near], col[near], row[near]
             across = [lift(col + side, row), lift(col - side, row)]
             down = [lift(col, row + side), lift(col, row - side)]
@@ -192,36 +191,35 @@ class Motion:
             length = np.linalg.norm(normal, axis=1)
             ok &= (length > 0) & (np.linalg.norm(across, axis=1) < 0.25)
             ok &= np.linalg.norm(down, axis=1) < 0.25
-            if np.count_nonzero(ok) < ALIGN_POINTS // 10:
-                return T
+            if np.count_nonzero(ok) < ALIGN_POINT_COUNT // 10:
+                return view_to_other
             normal, local = normal[ok] / length[ok][:, None], local[ok]
             error = ((lift(col[ok], row[ok]) - local) * normal).sum(1)
-            J = np.hstack([np.cross(local, normal), normal])
-            weighted = J / (1 + (error / 0.02) ** 2)[:, None]
+            jacobian = np.hstack([np.cross(local, normal), normal])
+            weighted = jacobian / (1 + (error / 0.02) ** 2)[:, None]
             # The damping keeps directions the surfaces don't fix, such as along a wall.
-            step = np.linalg.solve(weighted.T @ J + 1e-3 * len(J) * np.eye(6), weighted.T @ error)
-            change = np.eye(4)
-            change[:3, :3] = cv2.Rodrigues(step[:3])[0]
-            change[:3, 3] = step[3:]
-            T = change @ T
-        return T
+            damping = 1e-3 * len(jacobian) * np.eye(6)
+            step = np.linalg.solve(weighted.T @ jacobian + damping, weighted.T @ error)
+            view_to_other = recording.create_pose(step[:3], step[3:]) @ view_to_other
+        return view_to_other
 
     def vote(self, k, views, align):
         """Return (moving, compared) masks. views maps keyframe to View."""
-        z, nearest = views[k].raw, views[k].raw_nearest
+        depth, nearest = views[k].raw, views[k].raw_nearest
         # Pixels beside a hole or an edge are unreliable.
-        usable = ((nearest > 0.3) & (z < MAX_DEPTH) & (z - nearest < 0.05 * z)).ravel()
-        points = self.rays[usable] * z.ravel()[usable][:, None]
-        gap = GAP + GAP_PER_DEPTH2 * points[:, 2] ** 2
+        usable = (nearest > 0.3) & (depth < MAX_DEPTH_M) & (depth - nearest < 0.05 * depth)
+        usable = usable.ravel()
+        points = self.rays[usable] * depth.ravel()[usable][:, None]
+        gap = MIN_GAP_M + GAP_PER_DEPTH2 * points[:, 2] ** 2
         votes = np.zeros(len(points), int)
         checks = np.zeros(len(points), int)
-        for other in (k + o for o in OFFSETS):
+        for other in (k + o for o in COMPARED_OFFSETS):
             if other not in views:
                 continue
-            T = np.linalg.inv(self.poses[other]) @ self.poses[k]
+            view_to_other = np.linalg.inv(self.poses[other]) @ self.poses[k]
             if align:
-                T = self.align(points, views[other], T)
-            local, col, row, seen = self.project(points, T)
+                view_to_other = self.align(points, views[other], view_to_other)
+            local, col, row, seen = self.project(points, view_to_other)
             behind = views[other].ideal_nearest[row, col]
             checks[seen] += behind > 0
             votes[seen] += behind - local[:, 2] > gap[seen]
@@ -231,11 +229,11 @@ class Motion:
         compared.ravel()[usable] = checks >= MIN_VOTES
         moving = cv2.morphologyEx(moving, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         _, parts, stats, _ = cv2.connectedComponentsWithStats(moving)
-        large = stats[:, cv2.CC_STAT_AREA] >= MIN_BLOB
+        large = stats[:, cv2.CC_STAT_AREA] >= MIN_MOVING_REGION_PIXELS
         large[0] = False
         moving = large[parts].astype(np.uint8)
         smooth = usable.reshape(self.shape).astype(np.uint8)
-        for _ in range(GROW if moving.any() else 0):
+        for _ in range(MAX_SPREAD_PIXELS if moving.any() else 0):
             moving |= cv2.dilate(moving, np.ones((3, 3), np.uint8)) & smooth
         return moving > 0, compared
 
@@ -246,27 +244,11 @@ class Motion:
         return moving, compared
 
 
-def read_labels(folder, t, shape):
-    path = folder / "objects" / "labels" / f"{t:.6f}.png"
+def read_labels(folder, time, shape):
+    path = folder / "objects" / "labels" / f"{time:.6f}.png"
     if not path.exists():  # nothing was found in this keyframe
         return np.zeros(shape, np.uint16)
     return cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-
-
-class MovingMask:
-    """Pixels to ignore in each keyframe, for vio.py and mesh.py."""
-
-    def __init__(self, folder, grow=7):
-        self.folder = folder / "objects" / "moving"
-        if not self.folder.exists():
-            raise SystemExit("--filter-moving needs objects.py to be run first")
-        self.kernel = np.ones((2 * grow + 1,) * 2, np.uint8)  # outlines run a little small
-
-    def at(self, t, shape):
-        path = self.folder / f"{t:.6f}.png"
-        if not path.exists():
-            return np.zeros(shape, bool)
-        return cv2.dilate(cv2.imread(str(path), cv2.IMREAD_UNCHANGED), self.kernel) > 0
 
 
 def find_motion(folder, camera, files, times, poses):
@@ -276,15 +258,15 @@ def find_motion(folder, camera, files, times, poses):
 
     def work(k, views):
         moving, compared = motion.find(k, views)
-        labels = read_labels(folder, times[k], camera.size[::-1])[::STEP, ::STEP]
+        labels = read_labels(folder, times[k], camera.size[::-1])[::PIXEL_STEP, ::PIXEL_STEP]
         share = {}
         for value in np.unique(labels[labels > 0]):
             mine = (labels == value) & compared
-            if np.count_nonzero(mine) >= MIN_BLOB:
+            if np.count_nonzero(mine) >= MIN_MOVING_REGION_PIXELS:
                 share[int(value) - 1] = float(moving[mine].mean())
         return moving, share
 
-    reach = max(OFFSETS)
+    reach = max(COMPARED_OFFSETS)
     batch = 32
     views = {}
     with ThreadPoolExecutor(8) as pool:
@@ -306,10 +288,9 @@ def main():
     parser.add_argument("sequence", type=Path)
     folder = parser.parse_args().sequence
 
-    camera = vo.Camera(folder / "camera.json")
-    times, poses = evaluate.pose_matrices(evaluate.best_trajectory(folder))
-    by_time = {round(t, 6): (rgb, depth) for t, rgb, depth in vo.read_sequence(folder)}
-    files = [by_time[round(t, 6)] for t in times]
+    times, poses = recording.read_trajectory(recording.best_trajectory(folder))
+    frames = recording.Recording(folder, times)
+    camera, files = frames.camera, frames.image_paths
     shape = camera.size[::-1]
 
     out = folder / "objects"
@@ -327,7 +308,7 @@ def main():
     for i, track in enumerate(tracks):
         seen = shares.get(i, [])
         track["compared_keyframes"] = len(seen)
-        track["moving_keyframes"] = sum(share > MOVING_FRACTION for share in seen)
+        track["moving_keyframes"] = sum(share > MIN_MOVING_SHARE for share in seen)
         track["moving"] = (track["class"] in ALWAYS_MOVING
                            or track["moving_keyframes"] >= MIN_MOVING_KEYFRAMES)
         track["start"], track["end"] = (
@@ -337,12 +318,12 @@ def main():
     (out / "moving").mkdir()
     whole = [i + 1 for i, track in enumerate(tracks) if track["moving"]]
     filtered = 0
-    for t, moving in zip(times, masks):
+    for time, moving in zip(times, masks):
         mask = cv2.resize(moving.astype(np.uint8), camera.size, interpolation=cv2.INTER_NEAREST)
-        mask[np.isin(read_labels(folder, t, shape), whole)] = 1
+        mask[np.isin(read_labels(folder, time, shape), whole)] = 1
         if mask.any():
             filtered += 1
-            cv2.imwrite(str(out / "moving" / f"{t:.6f}.png"), mask * 255)
+            cv2.imwrite(str(out / "moving" / f"{time:.6f}.png"), mask * 255)
     print(f"something is filtered in {filtered} of {len(times)} keyframes")
 
     living = sum(track["class"] in ALWAYS_MOVING for track in tracks)

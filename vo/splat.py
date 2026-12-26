@@ -1,6 +1,6 @@
 """Train a Gaussian splat from a recording: a 3D model that renders like a photo.
 
-Starts from the measured depth and the VIO trajectory, so run vio.py (and loop.py)
+Starts from the measured depth and the camera path, so run vio.py, loop.py and align.py
 first. Training also corrects each camera pose slightly, fits each image's brightness,
 because the camera sets its own exposure, and blurs each rendering the way the moving
 camera blurred the photo, so the blur stays out of the model. Writes splat.ply, the common
@@ -10,6 +10,7 @@ out of training, real on the left and rendered on the right.
 
 import argparse
 import math
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -22,16 +23,13 @@ import torch.nn.functional as F
 from gsplat import MCMCStrategy, export_splats, rasterization
 from gsplat.optimizers import SelectiveAdam
 
-import detail
-import evaluate
-import objects
-import vo
+import recording
 
-HOLD_OUT = 8  # every 8th image is kept for scoring
-INIT_VOXEL = 0.015  # meters between starting Gaussians, at least
-CROP_VOXEL = 0.0015  # the same, inside --crop
-OUTSIDE = 0.1  # weight of the pixels that do not show the --crop box
-MAX_DEPTH = 5.0
+HOLD_OUT_STEP = 8  # every 8th image is kept for scoring
+START_SPACING_M = 0.015  # between starting Gaussians, at least
+CROP_START_SPACING_M = 0.0015  # the same, inside --crop
+OUTSIDE_WEIGHT = 0.1  # weight of the pixels that do not show the --crop box
+MAX_DEPTH_M = 5.0
 SH_DEGREE = 2  # how much color may change with viewing angle
 DEPTH_WEIGHT = 0.2
 SSIM_WEIGHT = 0.2
@@ -39,7 +37,7 @@ POSE_RATE = 1e-3
 EXPOSURE_RATE = 1e-2
 SHUTTER_RATE = 0.05
 PASSES = 30  # times each training image is used, at least
-SHUTTER = 0.008  # seconds, first guess; fitted for each image
+START_SHUTTER_S = 0.008  # first guess; fitted for each image
 BLUR_SAMPLES = 5
 DEVICE = "cuda"
 
@@ -53,59 +51,49 @@ class Views:
     are left out."""
 
     def __init__(self, folder, count, filter_moving=False, crop=None, skip=0):
-        camera = vo.Camera(folder / "camera.json")
-        self.size = camera.size
-        times, poses = evaluate.pose_matrices(evaluate.best_trajectory(folder))
+        times, poses = recording.read_trajectory(recording.best_trajectory(folder))
+        frames = recording.Recording(folder, times, filter_moving)
+        self.size, K = frames.camera.size, frames.camera.K
         self.start = poses
-        able = np.flatnonzero(times - times[0] >= skip)
+        usable = np.flatnonzero(times - times[0] >= skip)
         if crop:
-            poses = detail.SplatViews(folder / "splat_views.npz").correct(times, poses)
+            poses = recording.SplatViews(folder / "splat_views.npz").correct(times, poses)
             x, y, z = np.einsum("kji,kj->ki", poses[:, :3, :3], crop[:3] - poses[:, :3, 3]).T
-            u, v = x / z * camera.K[0, 0], y / z * camera.K[1, 1]
+            u, v = x / z * K[0, 0], y / z * K[1, 1]
             shown = (z > 0.1) & (abs(u) < self.size[0] / 2) & (abs(v) < self.size[1] / 2)
-            able = able[shown[able]]
-        files = {round(t, 6): (rgb, depth) for t, rgb, depth in vo.read_sequence(folder)}
-        files = [files[round(t, 6)] for t in times]
-        maps = camera.undistortion_maps()
-        inside = cv2.remap(np.ones(self.size[::-1], np.uint8), *maps, cv2.INTER_NEAREST) > 0
-        moving = objects.MovingMask(folder) if filter_moving else None
+            usable = usable[shown[usable]]
+        inside_photo = cv2.remap(np.ones(self.size[::-1], np.uint8), *frames.maps,
+                                 cv2.INTER_NEAREST) > 0
 
-        def sharpness(k):
-            gray = cv2.imread(str(folder / files[k][0]), cv2.IMREAD_REDUCED_GRAYSCALE_2)
+        def measure_sharpness(k):
+            gray = cv2.imread(str(folder / frames.image_paths[k][0]),
+                              cv2.IMREAD_REDUCED_GRAYSCALE_2)
             return cv2.Laplacian(gray, cv2.CV_64F).var()
 
         def load(k):
-            color = cv2.cvtColor(cv2.imread(str(folder / files[k][0])), cv2.COLOR_BGR2RGB)
-            z = cv2.imread(str(folder / files[k][1]), cv2.IMREAD_UNCHANGED)
-            use = np.ones(z.shape, np.uint8)
-            if moving:
-                use[moving.at(times[k], z.shape)] = 0
-            z[use == 0] = 0
-            color = cv2.remap(color, *maps, cv2.INTER_LINEAR)
-            z = cv2.remap(z, *maps, cv2.INTER_NEAREST).astype(np.float32) * camera.depth_scale
-            use = (cv2.remap(use, *maps, cv2.INTER_NEAREST) > 0) & inside
-            # Depth smears across object edges; drop pixels next to a jump.
-            kernel = np.ones((5, 5), np.uint8)
-            near, far = cv2.erode(z, kernel), cv2.dilate(z, kernel)
-            z[(near <= 0) | (far - near > 0.05 * z) | (z > MAX_DEPTH)] = 0
-            return color, z, use
+            depth = frames.still_depth(k)
+            missing_nearby = cv2.erode(depth, np.ones((5, 5), np.uint8)) <= 0
+            edges = recording.object_edges(depth, side_px=5)
+            depth[missing_nearby | edges | (depth > MAX_DEPTH_M)] = 0
+            return frames.photo(k), depth, inside_photo & ~frames.moving_pixels(k)
 
         with ThreadPoolExecutor(8) as pool:
-            sharp = np.array(list(pool.map(sharpness, range(len(files)))))
-            groups = np.array_split(able, min(count, len(able)))
-            self.chosen = [int(g[np.argmax(sharp[g])]) for g in groups]
+            sharpness = np.array(list(pool.map(measure_sharpness, range(len(times)))))
+            groups = np.array_split(usable, min(count, len(usable)))
+            self.chosen = [int(group[np.argmax(sharpness[group])]) for group in groups]
             color, depth, use = zip(*pool.map(load, self.chosen))
-        self.sharpness = sharp[self.chosen]
+        self.sharpness = sharpness[self.chosen]
         self.times = times[self.chosen]
         self.start = self.start[self.chosen]
         self.color, self.depth, self.use = (
             torch.from_numpy(np.stack(v)).pin_memory() for v in (color, depth, use))
         self.distance = float(np.median(self.depth[self.depth > 0][::1000]))
-        self.speed = self.camera_speed(times, poses)
+        speeds = recording.camera_speeds(times, poses)[self.chosen]
+        self.speeds = torch.from_numpy(speeds).float().to(DEVICE)
         self.poses = torch.from_numpy(poses[self.chosen]).float().to(DEVICE)
-        self.K = torch.from_numpy(camera.K).float().to(DEVICE)
+        self.K = torch.from_numpy(K).float().to(DEVICE)
         index = np.arange(len(self.chosen))
-        held = index % HOLD_OUT == HOLD_OUT // 2
+        held = index % HOLD_OUT_STEP == HOLD_OUT_STEP // 2
         self.train, self.test = index[~held], index[held]
         width, height = self.size
         y, x = torch.meshgrid(torch.arange(height, device=DEVICE),
@@ -134,23 +122,13 @@ class Views:
         enter, leave = torch.minimum(a, b).amax(-1), torch.maximum(a, b).amin(-1)
         return ((leave > enter) & (leave > 0)).float()[..., None]
 
-    def camera_speed(self, times, poses):
-        """Rotation and translation per second at each image, in the camera's frame."""
-        speed = []
-        for k in self.chosen:
-            a, b = max(k - 1, 0), min(k + 1, len(times) - 1)
-            move = np.linalg.inv(poses[a]) @ poses[b] / (times[b] - times[a])
-            turn = cv2.Rodrigues((np.linalg.inv(poses[a]) @ poses[b])[:3, :3])[0].ravel()
-            speed.append(np.concatenate([turn / (times[b] - times[a]), move[:3, 3]]))
-        return torch.from_numpy(np.array(speed)).float().to(DEVICE)
-
     def get(self, i):
         """Color from 0 to 1, depth, and usable pixels of one image, on the GPU."""
         color, depth, use = (v[i].to(DEVICE, non_blocking=True)
                              for v in (self.color, self.depth, self.use))
         return color / 255 * use[..., None], depth, use[..., None]
 
-    def points(self, voxel, inside=None):
+    def points(self, spacing_m, inside=None):
         """Colored world points from the training depth, one per voxel. With --crop, those
         inside or outside the box."""
         points, colors = torch.empty(0, 3, device=DEVICE), torch.empty(0, 3, device=DEVICE)
@@ -165,7 +143,7 @@ class Views:
             colors = torch.cat([colors, color[ok]])
             if not len(points):
                 continue
-            cell = torch.floor(points / voxel).long()
+            cell = torch.floor(points / spacing_m).long()
             cell -= cell.min(0).values
             size = cell.max(0).values + 1
             key = (cell[:, 0] * size[1] + cell[:, 1]) * size[2] + cell[:, 2]
@@ -192,7 +170,7 @@ def ssim(a, b):
             / ((ma ** 2 + mb ** 2 + 0.01 ** 2) * (va + vb + 0.03 ** 2)))
 
 
-def nudge(poses, change):
+def move_poses(poses, change):
     """Apply small rotations and translations, in the camera's own frame."""
     x, y, z = change[:, :3].unbind(-1)
     o = torch.zeros_like(x)
@@ -225,12 +203,12 @@ def smear(image, depth, K, speed, shutter):
 
 
 class Splat:
-    def __init__(self, points, colors, voxel):
+    def __init__(self, points, colors, spacing_m):
         n = len(points)
         sh = torch.zeros(n, (SH_DEGREE + 1) ** 2 - 1, 3, device=DEVICE)
         self.params = torch.nn.ParameterDict({
             "means": points,
-            "scales": torch.log(torch.ones(n, 3, device=DEVICE) * voxel * 0.6),
+            "scales": torch.log(torch.ones(n, 3, device=DEVICE) * spacing_m * 0.6),
             "quats": F.normalize(torch.randn(n, 4, device=DEVICE), dim=-1),
             "opacities": torch.full((n,), 0.0, device=DEVICE),  # sigmoid(0) = 0.5
             "sh0": ((colors - 0.5) / 0.28209479)[:, None],
@@ -238,10 +216,11 @@ class Splat:
         }).to(DEVICE)
 
     def render(self, poses, K, size, degree=SH_DEGREE):
-        p = self.params
+        params = self.params
         images, alpha, info = rasterization(
-            p["means"], p["quats"], torch.exp(p["scales"]), torch.sigmoid(p["opacities"]),
-            torch.cat([p["sh0"], p["shN"]], 1), torch.linalg.inv(poses),
+            params["means"], params["quats"], torch.exp(params["scales"]),
+            torch.sigmoid(params["opacities"]),
+            torch.cat([params["sh0"], params["shN"]], 1), torch.linalg.inv(poses),
             K.expand(len(poses), 3, 3), *size, sh_degree=degree, render_mode="RGB+ED",
             near_plane=0.05,
             # Packed needs far less memory, but its gradient is 3x slower here.
@@ -275,9 +254,29 @@ class Splat:
         return splat
 
     def save(self, path):
-        p = self.params
-        export_splats(p["means"], p["scales"], p["quats"], p["opacities"], p["sh0"],
-                      p["shN"], format="ply", save_to=str(path))
+        params = self.params
+        export_splats(*(params[name] for name in ("means", "scales", "quats", "opacities", "sh0",
+                                                  "shN")), format="ply", save_to=str(path))
+
+
+class SplatDepth:
+    """Depth of a splat from any camera, where the splat is solid."""
+
+    def __init__(self, path, K, width, height):
+        if not path.exists():
+            raise SystemExit(f"{path} does not exist; run splat.py first")
+        self.splat = Splat.load(path)
+        self.K, self.size = torch.from_numpy(K).float().to(DEVICE), (width, height)
+        self.lock = threading.Lock()
+
+    @torch.no_grad()
+    def depth(self, pose):
+        with self.lock:
+            pose = torch.from_numpy(pose).float().to(DEVICE)
+            _, depth, alpha, _ = self.splat.render(pose[None], self.K, self.size)
+            depth = (depth[0] * (alpha[0] > 0.95)).cpu().numpy()
+        depth[recording.object_edges(depth)] = 0
+        return depth
 
 
 def corrected(image, exposure):
@@ -285,36 +284,38 @@ def corrected(image, exposure):
     return image * torch.exp(exposure[:3]) + exposure[3:]
 
 
-def train(views, steps, most, depth_weight=DEPTH_WEIGHT, pose_rate=POSE_RATE,
+def train(views, steps, max_gaussians, depth_weight=DEPTH_WEIGHT, pose_rate=POSE_RATE,
           fit_exposure=True, blur=True, log=partial(print, flush=True)):
     torch.manual_seed(0)
-    voxel = INIT_VOXEL
+    spacing_m = START_SPACING_M
     focus = views.crop is not None
-    room = most * (0.3 if focus else 0.8)
-    points, colors = views.points(voxel, False if focus else None)
+    room = max_gaussians * (0.3 if focus else 0.8)
+    points, colors = views.points(spacing_m, False if focus else None)
     while len(points) > room:  # a large space starts coarser
-        voxel *= 1.2
-        points, colors = views.points(voxel, False if focus else None)
-    log(f"starting from {len(points)} Gaussians, {voxel * 100:.1f} cm apart")
+        spacing_m *= 1.2
+        points, colors = views.points(spacing_m, False if focus else None)
+    log(f"starting from {len(points)} Gaussians, {spacing_m * 100:.1f} cm apart")
     if focus:
-        fine, fine_colors = views.points(CROP_VOXEL, True)
-        log(f"and {len(fine)} in the box, {CROP_VOXEL * 100:.2f} cm apart")
-        voxel = torch.cat([torch.full((len(v), 1), size, device=DEVICE)
-                           for v, size in ((points, voxel), (fine, CROP_VOXEL))])
+        fine, fine_colors = views.points(CROP_START_SPACING_M, True)
+        log(f"and {len(fine)} in the box, {CROP_START_SPACING_M * 100:.2f} cm apart")
+        spacing_m = torch.cat([
+            torch.full((len(group), 1), group_spacing_m, device=DEVICE)
+            for group, group_spacing_m in ((points, spacing_m), (fine, CROP_START_SPACING_M))])
         points, colors = torch.cat([points, fine]), torch.cat([colors, fine_colors])
-    splat = Splat(points, colors, voxel)
-    p = splat.params
+    splat = Splat(points, colors, spacing_m)
+    params = splat.params
     # Steps follow the viewing distance, not the size of the space: a house needs the same
     # precision as a room. The strategy's random jitter follows this rate too.
     rates = {"means": 1.6e-4 * views.distance, "scales": 5e-3, "quats": 1e-3, "opacities": 5e-2,
              "sh0": 2.5e-3, "shN": 2.5e-3 / 20}
     # Only Gaussians in view are updated. Otherwise the pull toward fewer and smaller ones,
     # at the end of the loss, slowly erases every room the camera isn't looking at.
-    optimizers = {k: SelectiveAdam([{"params": [p[k]], "lr": rate}], eps=1e-15,
+    optimizers = {k: SelectiveAdam([{"params": [params[k]], "lr": rate}], eps=1e-15,
                                    betas=(0.9, 0.999)) for k, rate in rates.items()}
     fade = torch.optim.lr_scheduler.ExponentialLR(optimizers["means"], 0.01 ** (1 / steps))
-    strategy = MCMCStrategy(cap_max=most, refine_start_iter=300, refine_stop_iter=steps * 3 // 4)
-    strategy.check_sanity(p, optimizers)
+    strategy = MCMCStrategy(cap_max=max_gaussians, refine_start_iter=300,
+                            refine_stop_iter=steps * 3 // 4)
+    strategy.check_sanity(params, optimizers)
     state = strategy.initialize_state()
 
     # Only the image just used is updated. Plain Adam would keep moving the others, and
@@ -322,7 +323,7 @@ def train(views, steps, most, depth_weight=DEPTH_WEIGHT, pose_rate=POSE_RATE,
     count = len(views.poses)
     change = torch.zeros(count, 6, device=DEVICE, requires_grad=True)
     exposure = torch.zeros(count, 6, device=DEVICE, requires_grad=True)
-    shutter = torch.full((count, 1), math.log(SHUTTER), device=DEVICE, requires_grad=True)
+    shutter = torch.full((count, 1), math.log(START_SHUTTER_S), device=DEVICE, requires_grad=True)
     per_image = torch.optim.SparseAdam([{"params": [change], "lr": pose_rate},
                                         {"params": [shutter], "lr": SHUTTER_RATE},
                                         {"params": [exposure], "lr": EXPOSURE_RATE}])
@@ -339,28 +340,28 @@ def train(views, steps, most, depth_weight=DEPTH_WEIGHT, pose_rate=POSE_RATE,
                                 for v in (change, exposure, shutter))
         if not fit_exposure:
             light = light * 0
-        poses = nudge(views.poses[i:i + 1], moved)
+        poses = move_poses(views.poses[i:i + 1], moved)
         image, depth, _, info = splat.render(poses, views.K, views.size,
                                              min(SH_DEGREE, step // 1000))
-        real, z, use = views.get(i)
+        real, measured, use = views.get(i)
         image = image[0]
         if blur:
-            image = smear(image, depth[0], views.K, views.speed[i], torch.exp(opened[0]))
+            image = smear(image, depth[0], views.K, views.speeds[i], torch.exp(opened[0]))
         image = corrected(image, light[0]) * use
         error = (1 - SSIM_WEIGHT) * (image - real).abs()
         error = error + SSIM_WEIGHT * (1 - ssim(image.permute(2, 0, 1)[None],
                                                 real.permute(2, 0, 1)[None])[0].permute(1, 2, 0))
         if focus:
-            error = error * (OUTSIDE + (1 - OUTSIDE) * views.shows_box(i))
+            error = error * (OUTSIDE_WEIGHT + (1 - OUTSIDE_WEIGHT) * views.shows_box(i))
         loss = error.mean()
         if depth_weight:
-            known = z > 0
+            known = measured > 0
             # Depth noise grows with the square of the distance. Masked by multiplying:
             # the gradient of boolean indexing is very slow on the GPU.
-            error = (depth[0] - z).abs() / z.clamp(min=1) ** 2 * known
+            error = (depth[0] - measured).abs() / measured.clamp(min=1) ** 2 * known
             loss = loss + depth_weight * error.clamp(max=0.5).sum() / known.sum().clamp(min=1)
-        loss = loss + 0.01 * torch.sigmoid(p["opacities"]).mean()
-        loss = loss + 0.01 * torch.exp(p["scales"]).mean()
+        loss = loss + 0.01 * torch.sigmoid(params["opacities"]).mean()
+        loss = loss + 0.01 * torch.exp(params["scales"]).mean()
         total += loss.detach()
         loss.backward()
         in_view = (info["radii"][0] > 0).all(-1)
@@ -372,19 +373,19 @@ def train(views, steps, most, depth_weight=DEPTH_WEIGHT, pose_rate=POSE_RATE,
         rate = optimizers["means"].param_groups[0]["lr"]
         fade.step()
         fade_image.step()
-        strategy.step_post_backward(p, optimizers, state, step, info, lr=rate)
+        strategy.step_post_backward(params, optimizers, state, step, info, lr=rate)
         if (step + 1) % 1000 == 0:
-            log(f"step {step + 1}: mean loss {total / 1000:.4f}, {len(p['means'])} Gaussians")
+            log(f"step {step + 1}: mean loss {total / 1000:.4f}, {len(params['means'])} Gaussians")
             total = 0.0
     return splat, change.detach(), exposure.detach(), torch.exp(shutter.detach()[:, 0])
 
 
-def align(splat, views, i, steps, width=None, change=None, exposure=None):
+def fit_view(splat, views, i, steps, width=None, change=None, exposure=None):
     """Fit one image's pose, brightness and blur to a finished splat, using its first
     `width` columns. Returns the camera's (change, exposure, shutter)."""
     change = torch.zeros(1, 6, device=DEVICE) if change is None else change.clone()
     exposure = torch.zeros(6, device=DEVICE) if exposure is None else exposure.clone()
-    shutter = torch.tensor(math.log(SHUTTER), device=DEVICE)
+    shutter = torch.tensor(math.log(START_SHUTTER_S), device=DEVICE)
     for value in (change, exposure, shutter):
         value.requires_grad_()
     fit = torch.optim.Adam([{"params": [change], "lr": 1e-3},
@@ -392,9 +393,9 @@ def align(splat, views, i, steps, width=None, change=None, exposure=None):
                             {"params": [exposure], "lr": 1e-2}])
     real, _, use = views.get(i)
     for _ in range(steps):
-        image, depth, _, _ = splat.render(nudge(views.poses[i:i + 1], change),
+        image, depth, _, _ = splat.render(move_poses(views.poses[i:i + 1], change),
                                           views.K, views.size)
-        image = smear(image[0], depth[0], views.K, views.speed[i], torch.exp(shutter))
+        image = smear(image[0], depth[0], views.K, views.speeds[i], torch.exp(shutter))
         image = corrected(image, exposure).clamp(0, 1) * use
         (image - real)[:, :width].abs().mean().backward()
         fit.step()
@@ -413,15 +414,15 @@ def score(splat, views, steps=40):
     half = views.size[0] // 2
     for i in views.test:
         with torch.enable_grad():
-            change, exposure, shutter = align(splat, views, i, steps, half)
-        real, z, use = views.get(i)
+            change, exposure, shutter = fit_view(splat, views, i, steps, half)
+        real, measured, use = views.get(i)
         if views.crop is not None:
             use = use * views.shows_box(i)
-            z = z * views.in_box(views.world(i))
-        image, depth, _, _ = splat.render(nudge(views.poses[i:i + 1], change),
+            measured = measured * views.in_box(views.world(i))
+        image, depth, _, _ = splat.render(move_poses(views.poses[i:i + 1], change),
                                           views.K, views.size)
         crisp = corrected(image[0], exposure).clamp(0, 1) * use
-        image = smear(image[0], depth[0], views.K, views.speed[i], shutter)
+        image = smear(image[0], depth[0], views.K, views.speeds[i], shutter)
         image = corrected(image, exposure).clamp(0, 1) * use
         valid = use[:, half:, 0] > 0
         if not valid.any():
@@ -430,7 +431,7 @@ def score(splat, views, steps=40):
         psnr = -10 * torch.log10(((image - real)[:, half:][valid] ** 2).mean())
         alike = ssim(image.permute(2, 0, 1)[None], real.permute(2, 0, 1)[None])
         alike = alike[0, :, :, half:].mean(0)[valid].mean()
-        off = (depth[0] - z).abs()[z > 0]
+        off = (depth[0] - measured).abs()[measured > 0]
         off = off.median() if len(off) else torch.tensor(math.nan)
         results.append((psnr.item(), alike.item(), off.item()))
         pairs.append(torch.cat([real, crisp], 1).mul(255).byte().cpu().numpy())
@@ -439,7 +440,7 @@ def score(splat, views, steps=40):
 
 def save_views(path, views, used, change, exposure, shutter, **more):
     """Save what was learned about the images in `used`: pose, brightness, shutter time."""
-    poses = nudge(views.poses[used], change[used]).cpu().numpy().astype(float)
+    poses = move_poses(views.poses[used], change[used]).cpu().numpy().astype(float)
     steps = np.linalg.inv(views.start[used]) @ poses  # from the trajectory's poses
     total = [np.append(cv2.Rodrigues(s[:3, :3])[0], s[:3, 3]) for s in steps]
     np.savez(path, times=views.times[used], poses=poses, change=np.array(total),

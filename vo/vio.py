@@ -10,7 +10,6 @@ camera's frame, after smoothing over the whole sequence.
 """
 
 import argparse
-import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -20,20 +19,19 @@ import gtsam
 import numpy as np
 from gtsam.symbol_shorthand import B, L, V, X
 
-import evaluate
-import vo
+import recording
 
-GRAVITY = 9.81
-STILL_SECONDS = 2.0
+GRAVITY_M_PER_S2 = 9.81
+STILL_START_S = 2.0
 KEYFRAME_EVERY = 3  # frames
 MAX_TRACKS = 300
-MIN_SPACING = 20  # pixels between tracks
-BASELINE = 0.095  # D455 stereo baseline in meters; models depth noise as disparity noise
-PIXEL_SIGMA = 1.0
-DISPARITY_SIGMA = 0.2
-GATE_PX = 12.0  # tracks further than this from the IMU prediction are dropped
+MIN_SPACING_PX = 20  # between tracks
+STEREO_BASELINE_M = 0.095  # of the D455; models depth noise as disparity noise
+PIXEL_SIGMA_PX = 1.0
+DISPARITY_SIGMA_PX = 0.2
+MAX_PREDICTION_ERROR_PX = 12.0  # tracks further than this from the IMU prediction are dropped
 MIN_DEPTH_COVERAGE = 0.05  # emptier depth images are mostly wrong values; ignore them
-MIN_VISION = 10  # fewer observations than this counts as a vision dropout
+MIN_OBSERVATIONS = 10  # fewer observations than this counts as a vision dropout
 
 
 class Imu:
@@ -103,8 +101,8 @@ class Tracker:
         if ignore is not None:
             mask[ignore] = 0
         for x, y in self.pixels:
-            cv2.circle(mask, (int(x), int(y)), MIN_SPACING, 0, -1)
-        corners = cv2.goodFeaturesToTrack(self.gray, room, 0.01, MIN_SPACING, mask=mask)
+            cv2.circle(mask, (int(x), int(y)), MIN_SPACING_PX, 0, -1)
+        corners = cv2.goodFeaturesToTrack(self.gray, room, 0.01, MIN_SPACING_PX, mask=mask)
         if corners is None:
             return
         corners = corners.reshape(-1, 2)
@@ -119,7 +117,7 @@ def sample_depth(depth, pixels, scale):
     patch = np.stack([depth[row + dy, col + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
     patch = patch * scale
     z = np.median(patch, axis=0)
-    ok = (patch.min(0) > vo.MIN_DEPTH) & (z < vo.MAX_DEPTH)
+    ok = (patch.min(0) > recording.MIN_DEPTH_M) & (z < recording.MAX_DEPTH_M)
     ok &= (patch.max(0) - patch.min(0)) < 0.05 * z
     return np.where(ok, z, 0)
 
@@ -130,18 +128,20 @@ class Vio:
         self.body_T_camera = gtsam.Pose3(body_T_camera)
         K = camera.K
         self.mono_K = gtsam.Cal3_S2(K[0, 0], K[1, 1], 0, K[0, 2], K[1, 2])
-        self.stereo_K = gtsam.Cal3_S2Stereo(K[0, 0], K[1, 1], 0, K[0, 2], K[1, 2], BASELINE)
+        self.stereo_K = gtsam.Cal3_S2Stereo(K[0, 0], K[1, 1], 0, K[0, 2], K[1, 2],
+                                            STEREO_BASELINE_M)
         huber = gtsam.noiseModel.mEstimator.Huber.Create(1.345)
         # uR = uL - disparity, so uL and uR share the pixel error.
-        p, d = PIXEL_SIGMA ** 2, DISPARITY_SIGMA ** 2
+        left = PIXEL_SIGMA_PX ** 2
+        right = left + DISPARITY_SIGMA_PX ** 2
         self.stereo_noise = gtsam.noiseModel.Robust.Create(
             huber, gtsam.noiseModel.Gaussian.Covariance(
-                np.array([[p, p, 0], [p, p + d, 0], [0, 0, p]])))
+                np.array([[left, left, 0], [left, right, 0], [0, 0, left]])))
         self.mono_noise = gtsam.noiseModel.Robust.Create(
-            huber, gtsam.noiseModel.Isotropic.Sigma(2, PIXEL_SIGMA))
+            huber, gtsam.noiseModel.Isotropic.Sigma(2, PIXEL_SIGMA_PX))
 
         # Looser than the sensor's white noise, to absorb scale and timing errors.
-        params = gtsam.PreintegrationCombinedParams.MakeSharedU(GRAVITY)
+        params = gtsam.PreintegrationCombinedParams.MakeSharedU(GRAVITY_M_PER_S2)
         params.setAccelerometerCovariance(np.eye(3) * 1e-2 ** 2)
         params.setGyroscopeCovariance(np.eye(3) * 1e-3 ** 2)
         params.setIntegrationCovariance(np.eye(3) * 1e-4 ** 2)
@@ -156,7 +156,7 @@ class Vio:
         world_R_body = np.stack([side, np.cross(up, side), up])
         self.pose = gtsam.Pose3(gtsam.Rot3(world_R_body), np.zeros(3))
         self.velocity = np.zeros(3)
-        self.bias = gtsam.imuBias.ConstantBias(accel - up * GRAVITY, gyro)
+        self.bias = gtsam.imuBias.ConstantBias(accel - up * GRAVITY_M_PER_S2, gyro)
 
         self.isam = gtsam.ISAM2(gtsam.ISAM2Params())
         self.graph, self.values = gtsam.NonlinearFactorGraph(), gtsam.Values()
@@ -169,9 +169,9 @@ class Vio:
         self.times = [t]
         self.candidates = {}  # id -> (keyframe, observation, point in world)
         self.landmarks = set()
-        self.insert_state()
+        self.insert_pose_velocity_bias()
 
-    def insert_state(self):
+    def insert_pose_velocity_bias(self):
         k = len(self.times) - 1
         self.values.insert(X(k), self.pose)
         self.values.insert(V(k), self.velocity)
@@ -188,15 +188,15 @@ class Vio:
         self.graph.add(gtsam.CombinedImuFactor(
             X(k - 1), V(k - 1), X(k), V(k), B(k - 1), B(k), preintegrated))
         self.times.append(t)
-        self.insert_state()
+        self.insert_pose_velocity_bias()
 
     def camera_matrix(self):
         return self.pose.compose(self.body_T_camera).matrix()
 
-    def observe(self, ids, pixels, z):
+    def observe(self, ids, pixels, depths_m):
         """Add this keyframe's observations; return which tracks are still trusted."""
         k = len(self.times) - 1
-        T = self.camera_matrix()
+        camera_to_world = self.camera_matrix()
         trusted = np.ones(len(ids), bool)
         known, points = [], []
         for n, i in enumerate(ids):
@@ -209,7 +209,8 @@ class Vio:
 
         if known:
             known = np.array(known)
-            inliers = self.consistent(np.array(points), pixels[known], T)
+            inliers = self.find_consistent_points(
+                np.array(points), pixels[known], camera_to_world)
             trusted[known[~inliers]] = False
             for n, point in zip(known[inliers], np.array(points)[inliers]):
                 i = ids[n]
@@ -219,27 +220,29 @@ class Vio:
                     self.values.insert(L(i), point)
                     self.landmarks.add(i)
                     self.add_factor(first, i, *observation)
-                self.add_factor(k, i, pixels[n], z[n])
+                self.add_factor(k, i, pixels[n], depths_m[n])
             count = int(inliers.sum())
         else:
             count = 0
 
         K = self.camera.K
         for n, i in enumerate(ids):
-            if trusted[n] and z[n] > 0 and i not in self.landmarks and i not in self.candidates:
+            is_new = i not in self.landmarks and i not in self.candidates
+            if trusted[n] and depths_m[n] > 0 and is_new:
                 ray = np.array([(pixels[n, 0] - K[0, 2]) / K[0, 0],
                                 (pixels[n, 1] - K[1, 2]) / K[1, 1], 1])
-                self.candidates[i] = (k, (pixels[n], z[n]), T[:3, :3] @ (ray * z[n]) + T[:3, 3])
+                point = camera_to_world[:3, :3] @ (ray * depths_m[n]) + camera_to_world[:3, 3]
+                self.candidates[i] = (k, (pixels[n], depths_m[n]), point)
         return trusted, count
 
-    def consistent(self, points, pixels, T):
+    def find_consistent_points(self, points, pixels, camera_to_world):
         """Which landmarks agree with the IMU prediction. Rejects moving objects."""
-        local = (points - T[:3, 3]) @ T[:3, :3]
+        local = (points - camera_to_world[:3, 3]) @ camera_to_world[:3, :3]
         front = local[:, 2] > 0.1
         projected = local @ self.camera.K.T
         projected = projected[:, :2] / np.where(front, local[:, 2], 1)[:, None]
         error = np.linalg.norm(projected - pixels, axis=1)
-        inliers = front & (error < GATE_PX)
+        inliers = front & (error < MAX_PREDICTION_ERROR_PX)
         if inliers.sum() >= 6:
             ok, _, _, chosen = cv2.solvePnPRansac(
                 points[inliers], pixels[inliers].astype(np.float64), self.camera.K, None,
@@ -250,10 +253,10 @@ class Vio:
                 inliers[picked] = True
         return inliers
 
-    def add_factor(self, k, i, pixel, z):
+    def add_factor(self, k, i, pixel, depth_m):
         u, v = float(pixel[0]), float(pixel[1])
-        if z > 0:
-            right = u - self.camera.K[0, 0] * BASELINE / z
+        if depth_m > 0:
+            right = u - self.camera.K[0, 0] * STEREO_BASELINE_M / depth_m
             self.graph.add(gtsam.GenericStereoFactor3D(
                 gtsam.StereoPoint2(u, right, v), self.stereo_noise, X(k), L(i),
                 self.stereo_K, False, False, self.body_T_camera))
@@ -274,26 +277,26 @@ class Vio:
     def trajectory(self):
         """Smoothed camera poses, relative to the first."""
         estimate = self.isam.calculateBestEstimate()
-        T = np.array([estimate.atPose3(X(k)).compose(self.body_T_camera).matrix()
-                      for k in range(len(self.times))])
-        return np.linalg.inv(T[0]) @ T
+        poses = np.array([estimate.atPose3(X(k)).compose(self.body_T_camera).matrix()
+                          for k in range(len(self.times))])
+        return np.linalg.inv(poses[0]) @ poses
 
 
 def load_images(folder, sequence, ahead=16):
-    """Yield (t, gray, depth) in order, decoding ahead in threads. Depth is read
+    """Yield (time, gray, depth) in order, decoding ahead in threads. Depth is read
     only for keyframes and is None otherwise."""
 
     def load(n):
-        t, rgb, depth_file = sequence[n]
+        time, rgb, depth_file = sequence[n]
         gray = cv2.imread(str(folder / rgb), cv2.IMREAD_GRAYSCALE)
         if gray is None:
             raise OSError(f"Could not read {rgb}")
         if n % KEYFRAME_EVERY:
-            return t, gray, None
+            return time, gray, None
         depth = cv2.imread(str(folder / depth_file), cv2.IMREAD_UNCHANGED)
         if depth is None:
             raise OSError(f"Could not read {depth_file}")
-        return t, gray, depth
+        return time, gray, depth
 
     with ThreadPoolExecutor(4) as pool:
         pending = deque()
@@ -305,14 +308,14 @@ def load_images(folder, sequence, ahead=16):
             yield pending.popleft().result()
 
 
-def dropouts(times, counts):
+def find_vision_dropouts(times, counts):
     """Spans of keyframes with too little vision, as (start, end) seconds."""
     spans, start = [], None
-    for t, count in zip(times, counts):
-        if count < MIN_VISION and start is None:
-            start = t
-        elif count >= MIN_VISION and start is not None:
-            spans.append((start, t))
+    for time, count in zip(times, counts):
+        if count < MIN_OBSERVATIONS and start is None:
+            start = time
+        elif count >= MIN_OBSERVATIONS and start is not None:
+            spans.append((start, time))
             start = None
     if start is not None:
         spans.append((start, times[-1]))
@@ -329,22 +332,20 @@ def main():
     args = parser.parse_args()
     folder = args.sequence
     if args.filter_moving:
-        import objects  # imports this module, so not at the top
-        moving = objects.MovingMask(folder)
+        moving = recording.MovingMask(folder)
 
-    camera = vo.Camera(folder / "camera.json")
-    extrinsics = json.loads((folder / "camera.json").read_text())["color_to_imu"]
+    camera = recording.Camera(folder / "camera.json")
     body_T_camera = np.eye(4)
-    body_T_camera[:3, :3] = extrinsics["rotation"]
-    body_T_camera[:3, 3] = extrinsics["translation"]
+    body_T_camera[:3, :3] = camera.color_to_imu["rotation"]
+    body_T_camera[:3, 3] = camera.color_to_imu["translation"]
     R_bc = body_T_camera[:3, :3]
 
     imu = Imu(folder, args.imu_lag_ms / 1000)
-    sequence = list(vo.read_sequence(folder))
+    sequence = list(recording.read_image_paths(folder))
     # Images can precede the first usable IMU sample.
     sequence = [s for s in sequence if imu.t[0] <= s[0] <= imu.t[-1]]
     start = sequence[0][0]
-    accel, gyro = imu.mean(start, start + STILL_SECONDS)
+    accel, gyro = imu.mean(start, start + STILL_START_S)
     vio = Vio(camera, body_T_camera, accel, gyro, start)
     tracker = Tracker(camera)
     counts, blank_depth = [], 0
@@ -382,7 +383,7 @@ def main():
             counts.append(count)
         vio.optimize()
 
-    evaluate.write_trajectory(folder / "trajectory.txt", vio.times, vio.trajectory())
+    recording.write_trajectory(folder / "trajectory.txt", vio.times, vio.trajectory())
     # Any refinement was computed from the old trajectory.
     for name in ("trajectory_loop.txt", "trajectory_aligned.txt"):
         (folder / name).unlink(missing_ok=True)
@@ -390,7 +391,7 @@ def main():
     print(f"{len(vio.times)} keyframes, {len(vio.landmarks)} landmarks, "
           f"median {np.median(counts):.0f} observations per keyframe, "
           f"{blank_depth} keyframes without usable depth")
-    for a, b in dropouts(vio.times[1:], counts):
+    for a, b in find_vision_dropouts(vio.times[1:], counts):
         print(f"IMU only from {a - start:.1f} to {b - start:.1f} s")
     print(f"accel bias {vio.bias.accelerometer().round(3)} m/s^2, "
           f"gyro bias {vio.bias.gyroscope().round(4)} rad/s, "

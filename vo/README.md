@@ -24,7 +24,8 @@ Then unplug the camera and plug it back in.
 python record.py --name kitchen --preview   # q or Ctrl+C stops
 ```
 
-The file layout is described at the top of `record.py`.
+The file layout is described at the top of `record.py`. Every other script reads a recording through
+`recording.py`.
 
 Start with the camera still for 2-3 seconds (needed for gravity and gyro bias), keep
 yourself out of view, and finish where you started so drift can be measured. The
