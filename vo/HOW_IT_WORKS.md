@@ -1,7 +1,9 @@
 # How it works, what we found, and what went wrong
 
 We walk around indoors with one RealSense D455 camera, and get back a 3D model that we can
-walk through and measure. This doc has three parts:
+walk through and measure. This doc starts with
+[the five main challenges, in pictures](#the-five-main-challenges-in-pictures), and then has three
+parts:
 
 1. [How it works](#part-1-how-it-works): the steps, in the order we run them.
 2. [What we found](#part-2-what-we-found): what limits the quality, with numbers.
@@ -15,6 +17,82 @@ The commands are in [README.md](README.md). The numbers come from four recording
 | `room1` | a whole-house walk | 247 s | 52 m |
 | `gingerbread_house` | two gingerbread houses on a counter, with people walking by | 66 s | 6.5 m |
 | `house` | another whole-house walk, at night, with people around | 262 s | 66 m |
+
+## The five main challenges, in pictures
+
+These are in the order in which the steps meet them. Each one links to the details further down.
+
+### 1. Small errors add up, so the same wall appears twice
+
+We work out each camera position from the one before, so every tiny error is passed on (drift).
+After the 52 m walk in `room1`, the camera was about 0.7 m from where it should have been, and
+walls we passed twice showed up twice.
+
+![Before: the path does not close and one wall appears twice. After: the path closes and there is one wall.](docs/drift.png)
+
+Therefore, when the camera comes back to a place, we recognize it and pull the whole path together
+([step 4](#4-recognize-places-seen-twice-looppy)). At a place we kept out of the correction, the
+error fell from 54 to 24 cm. So this removes the double walls, but not the last centimeters.
+
+### 2. Photos and surfaces each miss one direction
+
+To remove those last centimeters, we compare whole surfaces and whole photos. Each has a blind
+direction. Two corridor walls fit just as well 9 cm further along, so surfaces alone let the path
+slide. A photo of a wall is sharp along the wall, but says little about the distance to it.
+
+![Surfaces alone slide along a corridor, photos alone are weak toward the wall, and both together fix both directions.](docs/photos_and_surfaces.png)
+
+So we solve for both together ([step 4b](#4b-line-up-photos-and-surfaces-alignpy)). Here is the
+result on `house`, measured where the camera saw the same place again at least 10 seconds later:
+
+![Shift between photos and gap between surfaces for five camera paths. Both together is best for photos and close to best for surfaces.](docs/path_accuracy.png)
+
+Surfaces alone win by 0.8 mm on their own score, but leave the photos 17 mm apart instead of 9.
+
+### 3. Far depth is noisy, but without it there are holes
+
+The D455 compares two infrared images, so its error grows with the square of the distance: twice as
+far means four times the error.
+
+![Depth error against distance: 0.5 cm at 1 m, 2 cm at 2 m, 8 cm at 4 m and 18 cm at 6 m.](docs/depth_error.png)
+
+We therefore stop the normal mesh at 3.5 m. In a large house, that leaves high walls and far rooms
+black. So we add rougher surface only there, and let the photos vote on every new piece, because
+fused noise also makes surface that isn't there
+([step 8b](#8b-fill-the-holes-fillpy-optional)). In `house`, the black share fell from 18.1% to
+3.7%.
+
+### 4. People move, but the math assumes that nothing does
+
+A person who walks by leaves a smear in the model, and can pull the camera path along. A neural
+network finds people, but it missed the sliding chair we tested with. So we also ask a simpler
+question: was this space empty a moment ago?
+
+![A moment earlier the camera saw through to the wall. Now something stands in that space, so it moved.](docs/moving_objects.png)
+
+This caught the chair in 135 of 143 keyframes, without knowing what a chair is
+([step 3](#3-leave-out-what-moves-objectspy-optional)). We leave out whatever either check finds.
+
+### 5. A splat can look sharp on the filmed path, and fuzzy everywhere else
+
+Training only compares the splat with our photos. Long, loose blobs can blend into a perfect picture
+from where we filmed, and look like brush strokes from anywhere else.
+
+![Long loose blobs look sharp from the filmed position but not from the side. Small flat blobs look clean from both.](docs/blobs.png)
+
+For a small object, we rebuild the splat from small flat blobs that lie on the surface
+([step 8](#8-rebuild-one-object-finely---crop-and-polishpy-optional)). It then scores 25.8 dB
+instead of 27.3 dB on the filmed path, but stays clean up close. We haven't done this for a whole
+house, so there the splat is best seen from near the filmed path (**F** in the viewer).
+
+### What we learned from all five
+
+- **Two weak checks beat one strong one**, if they fail in different ways: photos with surfaces, and
+  the network with the empty-space check.
+- **Judge on data the solve never saw.** Surfaces alone looked best on their own score, and only the
+  photos we held back showed the slide.
+- **Filming decides the most.** Slow steps, good light, and coming back to each place help more than
+  any later step. What the camera never saw stays empty.
 
 ## Part 1: How it works
 
@@ -453,6 +531,23 @@ These follow the same order as the steps in Part 1.
 
     The second try scored best of these but still looked feathery. That is why we chose by looking at
     close-ups as well as by the score, which only measures the filmed path.
+
+### Whole house
+
+21. **Surfaces alone slid along a corridor.** The path moved by up to 9 cm, although the surfaces fit
+    better than before. We added the photo comparison, and count a surface direction only if at least
+    4% of the surface faces it.
+22. **Our first way to score the path was too rough.** Corner matches are off by about 17 mm
+    themselves, so they couldn't show an improvement of a few millimeters. We now hold back 15% of
+    the photo pairs, and score the path on those.
+23. **Filling holes also added walls that don't exist.** Far depth is noisy, and noise from many
+    images can add up to a surface. The photos now vote, and a piece stays only if it fills a hole
+    more than 3 times as often as it hides something real.
+24. **A better path no longer matched the splat.** The splat keeps the path it was trained on, so a
+    mesh on the new path would sit beside it. `mesh.py --detail` and `fill.py` therefore follow the
+    splat's path, and after `align.py` we train the splat again.
+25. **The splat looked rough in the viewer, but fine in a video.** The video followed the filmed path,
+    and in the viewer we had walked away from it. **F** now flies along the filmed path.
 
 ## What is still open
 
