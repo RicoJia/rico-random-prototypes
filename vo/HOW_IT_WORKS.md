@@ -80,6 +80,11 @@ from where we filmed, and look like brush strokes from anywhere else.
 
 ![Long loose blobs look sharp from the filmed position but not from the side. Small flat blobs look clean from both.](docs/blobs.png)
 
+Here are the gingerbread houses up close, away from the filmed path. In the middle, the white icing
+breaks up into strokes:
+
+![Two gingerbread houses, each drawn from the surface, from the splat trained on photos, and from the polished splat.](docs/gingerbread_models.jpg)
+
 For a small object, we rebuild the splat from small flat blobs that lie on the surface
 ([step 8](#8-rebuild-one-object-finely---crop-and-polishpy-optional)). It then scores 25.8 dB
 instead of 27.3 dB on the filmed path, but stays clean up close. We haven't done this for a whole
